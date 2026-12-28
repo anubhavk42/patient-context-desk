@@ -126,6 +126,7 @@ export function unpackMemory(text) {
 
 export class MekoStore {
   mode = 'meko';
+  waits = [700, 1500];
   constructor(client, ids) {
     this.client = client; this.ids = ids; this.run = randomUUID().slice(0, 8);
     this.records = new Map(); this.conversations = new Map(); this.memories = [];
@@ -174,8 +175,9 @@ export class MekoStore {
     return structuredClone(this.memories.filter(m => m.datapack === datapack && m.patientId === patientId));
   }
   async addMemory(datapack, memory, ctx) {
-    const full = { ...memory, savedAt: Date.now() };
-    const r = await this.client.call('memory_add', { text: packMemory(full), ...await this.base(datapack, ctx) });
+    const base = await this.base(datapack, ctx);
+    const full = { ...memory, savedAt: Date.now(), conversationId: base.conversation_id };
+    const r = await this.client.call('memory_add', { text: packMemory(full), ...base });
     const saved = { ...full, datapack, id: r.results?.[0]?.id?.slice(0, 8) ?? 'saved' };
     this.memories.push(saved);
     return structuredClone(saved);
@@ -185,6 +187,17 @@ export class MekoStore {
     const saved = await this.client.call('conversation_add_message', { input, output, reasoning, plan, seed: randomUUID(), ...base });
     if (usage?.total_tokens) await this.client.call('track_token_usage', { conversation_id: base.conversation_id, datapack_id: base.datapack_id, name: `desk_${ctx.actor}`, ...usage, ...(saved.message_id ? { message_id: saved.message_id } : {}) })
       .catch(e => { throw new MekoError(`the answer was saved, but not its token count (${e.message})`); });
+    return { conversationId: base.conversation_id, messageId: saved.message_id ?? null };
+  }
+  // Reads a saved step back from Meko. A step saved moments ago can take a little while to appear.
+  async getTurn(datapack, actor, { conversationId, messageId, says }, waits = this.waits) {
+    for (let i = 0; ; i++) {
+      const c = await this.client.call('conversation_get', { conversation_id: conversationId, datapack_id: this.ids[datapack], agent_id: `desk_${actor}`, include_messages: true });
+      const m = (c.messages ?? []).find(x => (messageId ? (x.message_id ?? x.id) === messageId : says && String(x.output ?? '').includes(says)));
+      if (m) return { input: m.input ?? '', output: m.output ?? '', reasoning: m.reasoning ?? '', plan: Array.isArray(m.plan) ? m.plan : [m.plan].filter(Boolean), at: Date.parse(m.created_at) || null, id: String(m.message_id ?? m.id ?? '').slice(0, 8) };
+      if (i >= waits.length) return null;
+      await new Promise(r => setTimeout(r, waits[i]));
+    }
   }
   async listMemories() { return structuredClone(this.memories); }
 }

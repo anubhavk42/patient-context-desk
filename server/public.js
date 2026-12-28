@@ -16,8 +16,9 @@ export class VisitorStore {
   addMemory(datapack, memory, ctx) { return this.own.addMemory(datapack, { ...memory, visitor: this.visitor }, ctx); }
   async searchMemory(...a) { return this.mine(await this.own.searchMemory(...a)); }
   async listMemories() { return this.mine(await this.own.listMemories()); }
+  getTurn(...a) { return this.own.getTurn(...a); }
   async addTurn(...a) {
-    if (!this.turnAllowed()) throw new Error('the public demo has reached its daily save limit');
+    if (!this.turnAllowed(a[2].actor)) throw new Error('the public demo has reached its daily save limit');
     return this.own.addTurn(...a);
   }
 }
@@ -31,7 +32,13 @@ export class Visitors {
     const day = new Date(this.now()).toISOString().slice(0, 10);
     if (day !== this.day) { this.day = day; this.actions = 0; this.gemini = 0; this.turns = 0; for (const v of this.map.values()) v.used = 0; }
   }
-  turnAllowed() { this.roll(); return ++this.turns <= this.limits.savedTurnsPerDay; }
+  // Opening a patient saves a summary step, so summaries may use only half. The rest is kept for decisions.
+  turnAllowed(actor) {
+    this.roll();
+    if (this.turns >= this.limits.savedTurnsPerDay * (actor === 'summary' ? 0.5 : 1)) return false;
+    this.turns++;
+    return true;
+  }
   get(cookie = '') {
     this.roll();
     const id = cookie.match(/(?:^|;\s*)desk=([0-9a-f-]{36})(?:;|$)/)?.[1];

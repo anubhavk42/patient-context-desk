@@ -17,6 +17,7 @@ const mustBePatient = id => { if (!Object.hasOwn(DATAPACKS.clinical, id)) throw 
 export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
   const gate = new Gateway(store);
   const alerts = [];
+  const steps = new Map(); // alert id -> the steps behind it, for the decision trace
   const needAi = () => { if (!ai) throw new Error('Gemini is not connected. Run: npm run setup:gemini'); };
 
   const api = {
@@ -94,13 +95,15 @@ export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
         alerts.push(alert);
         return alert;
       });
+      const fresh = results.filter(a => !steps.has(a.id));
       const outcome = results.length ? 'flagged' : facts.recognised ? 'no_match' : 'not_covered';
-      await gate.turn('checker', 'pharmacy', patientId, {
+      const step = await gate.turn('checker', 'pharmacy', patientId, {
         input: `Check this change for ${patientId}: ${text}`,
-        output: { flagged: `Flagged: ${results.map(a => `${a.title}. ${a.reason}`).join(' ')}`, no_match: 'No listed problem found.', not_covered: 'Not covered. Nothing was checked.' }[outcome],
-        reasoning: results.length ? results[0].why.map(w => `${w.fact} (${w.from})`).join('. ') : 'None of the fixed rules matched.',
+        output: { flagged: `Flagged: ${results.map(a => `${a.title}. ${a.reason}${a.status === 'known' ? ` Already approved, memory ${a.memoryId}. The pharmacist was not asked again.` : ''}`).join(' ')}`, no_match: 'No listed problem found.', not_covered: 'Not covered. Nothing was checked.' }[outcome],
+        reasoning: results.length ? results.flatMap(a => a.why.map(w => `${w.fact} (${w.from})`)).filter((x, i, all) => all.indexOf(x) === i).join('\n') : 'None of the fixed rules matched.',
         plan: ['Read clinical record', 'Read pharmacy record', 'Search approved memories', 'Apply the fixed rules'],
       });
+      for (const a of fresh) steps.set(a.id, [step]);
       return { outcome, alerts: structuredClone(results) };
     },
 
@@ -111,7 +114,7 @@ export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
       if (approve === true) {
         alert.status = 'saving'; // a second click must not save twice
         const saved = await gate.remember('pharmacist', 'pharmacy', {
-          patientId: alert.patientId, ruleId: alert.ruleId, title: alert.title, reason: alert.reason, note: alert.note, session: gate.session, approvedOn: new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }),
+          patientId: alert.patientId, ruleId: alert.ruleId, title: alert.title, reason: alert.reason, note: alert.note, session: gate.session, checked: steps.get(alert.id)?.[0]?.ref ?? null, approvedOn: new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }),
         }).catch(e => { alert.status = 'waiting'; throw e; });
         alert.memoryId = saved.id;
         alert.status = 'approved';
@@ -119,6 +122,13 @@ export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
         alert.status = 'rejected';
         gate.log('pharmacist', 'Reject alert', 'pharmacy', alert.patientId, true, `${alert.id} not saved to memory`);
       }
+      // Saved after the memory, so Meko can link the memory to this step.
+      steps.get(alert.id).push(await gate.turn('pharmacist', 'pharmacy', alert.patientId, {
+        input: `Review alert for ${alert.patientId}: ${alert.title}. ${alert.reason}`,
+        output: approve === true ? `Approved and saved as ${alert.memoryId}` : 'Rejected and not saved',
+        reasoning: alert.note ? `Pharmacist's note: ${alert.note}` : 'The pharmacist gave no note.',
+        plan: approve === true ? ['Read the alert', 'Approve it', 'Save it to shared memory'] : ['Read the alert', 'Reject it'],
+      }));
       return structuredClone(alert);
     },
 
@@ -161,8 +171,37 @@ export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
       if (!alert) throw new Error('Unknown alert');
       const result = await writeExplanation(ai, alert);
       alert.explanation = { by: result.by, text: result.text, note: result.note };
-      await gate.turn('checker', 'pharmacy', alert.patientId, { input: `Explain alert ${alert.title} for ${alert.patientId}.`, output: result.text, reasoning: result.note || 'The alert came from a fixed rule. Gemini wrote only this explanation.', plan: ['Use the facts behind the alert', 'Write', 'Check against the facts'], usage: result.usage });
+      const step = await gate.turn('checker', 'pharmacy', alert.patientId, { input: `Explain alert ${alert.title} for ${alert.patientId}.`, output: result.text, reasoning: result.note || 'The alert came from a fixed rule. Gemini wrote only this explanation.', plan: ['Use the facts behind the alert', 'Write', 'Check against the facts'], usage: result.usage });
+      steps.get(alert.id).push(step);
       return structuredClone(alert);
+    },
+
+    // Shows how one alert came about, step by step. Each step is read back from where it was saved.
+    async trace({ alertId }) {
+      const alert = alerts.find(a => a.id === alertId);
+      if (!alert) throw new Error('Unknown alert');
+      const { patientId } = alert, own = [...steps.get(alert.id)];
+      const memory = alert.memoryId ? (await gate.recall('checker', 'pharmacy', patientId)).find(m => m.id === alert.memoryId) : null;
+      const saved = memory ? [{ kind: 'memory', actor: 'pharmacist', datapack: 'pharmacy', id: memory.id, title: memory.title, note: memory.note, approvedOn: memory.approvedOn, session: memory.session, at: memory.savedAt ?? null }] : [];
+      const turn = async (step, kind) => {
+        const back = step.ref && gate.store.getTurn ? await gate.replay(step.actor, step.datapack, patientId, step.ref) : null;
+        if (!back && !step.input) return null; // an older step that is only in Meko and could not be read
+        const { input, output, reasoning, plan, at } = back ?? step;
+        return { kind, actor: step.actor, datapack: step.datapack, session: step.session, input, output, reasoning, plan, at: at ?? step.at ?? null, id: back?.id ?? null, readBack: Boolean(back) };
+      };
+      const list = [];
+      if (alert.status === 'known' && memory) {
+        if (memory.checked) list.push(await turn({ actor: 'checker', datapack: 'pharmacy', session: memory.session, ref: memory.checked }, 'check'));
+        if (memory.conversationId) list.push(await turn({ actor: 'pharmacist', datapack: 'pharmacy', session: memory.session, ref: { conversationId: memory.conversationId, says: `saved as ${memory.id}` } }, 'decision'));
+        list.push(...saved);
+      }
+      for (const s of own) {
+        const kind = s.actor === 'pharmacist' ? 'decision' : s.input.startsWith('Explain') ? 'explain' : alert.status === 'known' ? 'reuse' : 'check';
+        list.push(await turn(s, kind));
+        if (kind === 'decision') list.push(...saved);
+      }
+      const found = list.filter(Boolean), turns = found.filter(s => s.kind !== 'memory');
+      return { alertId, title: alert.title, ruleId: alert.ruleId, source: alert.source, url: alert.url, steps: found, missing: list.length - found.length, readBack: turns.filter(s => s.readBack).length, turns: turns.length, mode: gate.store.mode ?? 'local' };
     },
 
     async askBilling({ patientId, question }) {

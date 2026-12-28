@@ -52,11 +52,22 @@ export class Gateway {
     return saved;
   }
   // Saves what the agent was asked and what it answered. A failure here never hides the answer.
+  // Returns a step for the decision trace. step.ref says where Meko keeps it, when it was saved.
   async turn(actor, datapack, patientId, turn) {
-    if (!this.store.addTurn) return;
+    const step = { actor, datapack, session: this.session, at: Date.now(), input: turn.input, output: turn.output, reasoning: turn.reasoning, plan: turn.plan, ref: null };
+    if (!this.store.addTurn) return step;
     this.guard(actor, 'read', 'Save conversation', datapack, patientId);
     let detail = turn.usage?.total_tokens ? `Saved. ${turn.usage.total_tokens} Gemini tokens` : 'Saved';
-    try { await this.store.addTurn(datapack, turn, this.ctx(actor)); } catch (e) { detail = `Problem: ${e.message}`; }
+    try { step.ref = await this.store.addTurn(datapack, turn, this.ctx(actor)) ?? null; } catch (e) { detail = `Problem: ${e.message}`; }
     this.log(actor, 'Save conversation', datapack, patientId, true, detail);
+    return step;
+  }
+  // Reads one saved step back. An agent can read only the steps it saved itself.
+  async replay(actor, datapack, patientId, ref) {
+    this.guard(actor, 'read', 'Read trace', datapack, patientId);
+    let turn = null, detail = 'Not found';
+    try { turn = await this.store.getTurn(datapack, actor, ref); if (turn) detail = 'Step returned'; } catch (e) { detail = `Problem: ${e.message}`; }
+    this.log(actor, 'Read trace', datapack, patientId, true, detail);
+    return turn;
   }
 }

@@ -36,8 +36,12 @@ Open http://localhost:3000. Run the tests with `npm test`.
 | Datapacks | clinical, pharmacy, billing |
 | Knowledge base | One file per patient in each datapack |
 | Memory | Alerts a pharmacist approved |
-| Conversations | What each agent was asked, answered and why |
+| Conversations | What each agent and the pharmacist did, and why. **Trace this decision** reads these steps back |
 | Token tracking | Gemini tokens used for each answer |
+
+## Tracing a decision
+
+Press **Trace this decision** on any alert to see what was read, which rule matched, who approved it and where the approval was reused. The steps are read back from Meko conversations and memory, so the trace still works after the app restarts. If Meko cannot return a step, the app says so. Each agent can read back only the steps it saved.
 
 ## What Gemini does
 

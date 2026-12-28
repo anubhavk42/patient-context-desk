@@ -19,14 +19,24 @@ const KEY = 'mko_tkn_test';
 const asStored = (text, file) => text.replace(/^# (.+)\n+/, `Document: ${file.replace('.md', '')}\nSection: $1\n\n`);
 async function fakeMeko({ sse = false } = {}) {
   const docs = { clinical: [], pharmacy: [], billing: [] }, memories = [], conversations = new Map(), calls = [], tickets = new Map(), usageRows = [];
-  let live = randomUUID(), base, leaked = false;
+  let live = randomUUID(), base, leaked = false, turnCount = 0;
   const tools = {
     conversation_create: a => { if (!conversations.has(a.session_id)) conversations.set(a.session_id, { id: randomUUID().replaceAll('-', ''), agent_id: a.agent_id, dp: a.datapack_id }); return conversations.get(a.session_id); },
     datapack_list: () => ['clinical', 'pharmacy', 'billing', 'meko_default_datapack'].map(n => ({ datapack_id: `id-${n}`, datapack_name: n, grant: 'owner' })),
     knowledgebase_search: a => ({ results: [...docs[a.datapack_id.slice(3)]].reverse().map(t => ({ chunk_text: t })) }),
     memory_add: a => { const m = { id: randomUUID(), data: a.text, dp: a.datapack_id }; memories.unshift(m); return { results: [{ id: m.id }] }; },
     memory_get_all: a => { const all = memories.filter(m => m.dp === a.datapack_id), n = 1; return { memories: all.slice((a.page - 1) * n, a.page * n), total_pages: Math.ceil(all.length / n) }; },
-    conversation_add_message: a => { const c = [...conversations.values()].find(x => x.id === a.conversation_id); return c?.agent_id === a.agent_id && c.dp === a.datapack_id ? { status: 'accepted', message_id: 'msg1' } : { error: 'agent_id_mismatch', detail: 'mismatch' }; },
+    conversation_add_message: a => {
+      const c = [...conversations.values()].find(x => x.id === a.conversation_id);
+      if (!(c?.agent_id === a.agent_id && c.dp === a.datapack_id)) return { error: 'agent_id_mismatch', detail: 'x' };
+      const message_id = `msg${++turnCount}`; (c.turns ??= []).push({ message_id, input: a.input, output: a.output, reasoning: a.reasoning, plan: a.plan, created_at: new Date().toISOString() });
+      return { status: 'accepted', message_id };
+    },
+    conversation_get: a => {
+      const c = [...conversations.values()].find(x => x.id === a.conversation_id);
+      if (!c || c.agent_id !== a.agent_id) return { error: 'not_found', detail: 'No such conversation' };
+      return { id: c.id, agent_id: c.agent_id, messages: a.include_messages ? structuredClone(c.turns ?? []) : undefined };
+    },
     track_token_usage: a => { usageRows.push(a); return { status: 'ok' }; },
   };
   const srv = createServer(async (req, res) => {
@@ -60,7 +70,7 @@ async function fakeMeko({ sse = false } = {}) {
   });
   await new Promise(r => srv.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${srv.address().port}`;
-  return { base, docs, memories, calls, usageRows, expire: () => { live = randomUUID(); }, leaked: () => leaked, close: () => { srv.closeAllConnections(); srv.close(); } };
+  return { base, docs, memories, calls, conversations, usageRows, expire: () => { live = randomUUID(); }, leaked: () => leaked, close: () => { srv.closeAllConnections(); srv.close(); } };
 }
 
 test('every patient file reads back exactly as the app data', async () => {
@@ -103,11 +113,48 @@ for (const sse of [false, true]) test(`full story through Meko (${sse ? 'event s
     const c2 = new MekoClient({ key: KEY, url: `${m.base}/mcp` });
     const withAi = createService(new MekoStore(c2, await findDatapacks(c2, DATAPACK_NAMES)), ai).api;
     assert.equal((await withAi.write({ patientId: 'P01' })).by, 'gemini');
-    assert.equal(m.usageRows.length, 1); assert.equal(m.usageRows[0].total_tokens, 15); assert.equal(m.usageRows[0].message_id, 'msg1');
+    assert.equal(m.usageRows.length, 1); assert.equal(m.usageRows[0].total_tokens, 15); assert.match(m.usageRows[0].message_id, /^msg\d+$/);
     assert.match((await withAi.state()).audit.at(-1).detail, /^Saved\. 15 Gemini tokens$/);
     const { audit, mode } = await api.state();
     assert.equal(mode, 'meko'); assert.ok(audit.filter(x => x.action === 'Save conversation').every(x => x.detail === 'Saved'));
   } finally { m.close(); }
+});
+test('a decision is traced from the first check to its reuse after a restart, from Meko', async () => {
+  const m = await fakeMeko();
+  try {
+    await uploadAll({ key: KEY, mcpUrl: `${m.base}/mcp`, api: `${m.base}/api`, pause: 0, log() {} });
+    const start = async () => { const c = new MekoClient({ key: KEY, url: `${m.base}/mcp` }), s = new MekoStore(c, await findDatapacks(c, DATAPACK_NAMES)); s.waits = [1]; return createService(s).api; };
+    let api = await start();
+    const update = 'New medicine: ibuprofen 400 mg three times daily';
+    const a = (await api.check({ patientId: 'P01', update })).alerts[0];
+    let t = await api.trace({ alertId: a.id });
+    assert.deepEqual(t.steps.map(s => s.kind), ['check']);
+    assert.match(t.steps[0].reasoning, /Current medicines: Warfarin 3 mg once daily \(pharmacy record\)/); assert.match(t.steps[0].reasoning, /Rule R01/);
+    const memoryId = (await api.decide({ alertId: a.id, approve: true })).memoryId;
+    t = await api.trace({ alertId: a.id });
+    assert.deepEqual(t.steps.map(s => s.kind), ['check', 'decision', 'memory']);
+    assert.equal(t.readBack, 2); assert.equal(t.turns, 2); assert.equal(t.steps[1].actor, 'pharmacist');
+
+    api = await start(); // the app forgets everything; only Meko remembers
+    const b = (await api.check({ patientId: 'P01', update })).alerts[0];
+    t = await api.trace({ alertId: b.id });
+    assert.deepEqual(t.steps.map(s => s.kind), ['check', 'decision', 'memory', 'reuse']);
+    assert.equal(t.readBack, 3); assert.equal(t.missing, 0); assert.ok(t.steps.every(s => s.at));
+    assert.match(t.steps[1].output, new RegExp(`saved as ${memoryId}`)); assert.match(t.steps[3].reasoning, new RegExp(`shared memory ${memoryId}`));
+    assert.ok((await api.state()).audit.some(x => x.action === 'Read trace' && x.detail === 'Step returned'));
+
+    for (const c of m.conversations.values()) c.turns = []; // Meko lost the steps: say so, and never invent them
+    t = await api.trace({ alertId: b.id });
+    assert.deepEqual(t.steps.map(s => s.kind), ['memory', 'reuse']); assert.equal(t.missing, 2); assert.equal(t.readBack, 0);
+    await assert.rejects(api.trace({ alertId: 'A99' }), /Unknown alert/);
+  } finally { m.close(); }
+});
+test('without Meko a rejected alert is traced from the app', async () => {
+  const { api } = createService();
+  const a = (await api.check({ patientId: 'P01', update: 'New medicine: ibuprofen 400 mg three times daily' })).alerts[0];
+  await api.decide({ alertId: a.id, approve: false });
+  const t = await api.trace({ alertId: a.id });
+  assert.deepEqual(t.steps.map(s => s.kind), ['check', 'decision']); assert.equal(t.readBack, 0); assert.equal(t.mode, 'local'); assert.match(t.steps[1].output, /Rejected/);
 });
 test('a wrong key gives a clear message without the key', async () => {
   const m = await fakeMeko();
@@ -158,6 +205,7 @@ test('public demo keeps visitors apart, limits use and protects the demo datapac
     assert.equal((await post('summary', { patientId: 'P01' }, a)).body.memories.length, 1);
     assert.equal((await post('summary', { patientId: 'P01' }, b)).body.memories.length, 0);
     assert.equal((await post('decide', { alertId: al.id, approve: true }, b)).status, 400);
+    assert.equal((await post('trace', { alertId: al.id }, b)).status, 400);
     assert.ok(m.memories.every(x => x.dp === 'id-meko_default_datapack')); assert.doesNotMatch(JSON.stringify(m.memories), /rude/);
     assert.equal((await post('write', { patientId: 'P01' }, b)).body.by, 'gemini');
     assert.match((await post('write', { patientId: 'P01' }, b)).body.error, /Gemini has reached/);

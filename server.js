@@ -18,7 +18,7 @@ const json = (res, status, body) => send(res, status, 'application/json', JSON.s
 // makeStore gives a fresh store: undefined keeps data in memory, or it returns a MekoStore.
 // publicHost turns on the public demo: separate visitors, daily limits and no free-text notes.
 export function makeServer(makeStore = () => undefined, ai = null, { publicHost = null, limits } = {}) {
-  const visitors = publicHost ? new Visitors(id => createService(makeStore(id, () => visitors.turnAllowed()), ai), limits) : null;
+  const visitors = publicHost ? new Visitors(id => createService(makeStore(id, actor => visitors.turnAllowed(actor)), ai), limits) : null;
   const solo = { service: visitors ? null : createService(makeStore(), ai) };
   const run = {
     state: v => v.service.api.state(),
@@ -27,11 +27,12 @@ export function makeServer(makeStore = () => undefined, ai = null, { publicHost 
     decide: (v, a) => v.service.api.decide(visitors ? { ...a, note: '' } : a),
     write: (v, a) => v.service.api.write(a),
     explain: (v, a) => v.service.api.explain(a),
+    trace: (v, a) => v.service.api.trace(a),
     askBilling: (v, a) => v.service.api.askBilling(a),
     billing: (v, a) => v.service.api.billing(a),
     newSession: v => v.service.api.newSession(),
     runTests: () => runTests(),
-    reset: v => { v.service = createService(visitors ? makeStore(v.id, () => visitors.turnAllowed()) : makeStore(), ai); return {}; },
+    reset: v => { v.service = createService(visitors ? makeStore(v.id, actor => visitors.turnAllowed(actor)) : makeStore(), ai); return {}; },
   };
   return createServer(async (req, res) => {
     const host = req.headers.host ?? '';
