@@ -2,7 +2,7 @@
 import { DATAPACKS } from './data.js';
 import { CASES } from './cases.js';
 import { MemoryStore } from './store.js';
-import { ACCESS, AccessDenied, DATAPACK_NAMES, Gateway } from './gateway.js';
+import { ACCESS, AccessDenied, DATAPACK_NAMES, GUIDANCE_PACK, Gateway } from './gateway.js';
 import { answerBilling, summaryFacts, writeExplanation, writeSummary } from './writer.js';
 import { RULES, findProblems, readFacts } from './rules.js';
 
@@ -42,7 +42,8 @@ export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
         allergyAnswers: ALLERGY_ANSWERS,
         ruleCount: RULES.length,
         access: ACCESS,
-        datapacks: DATAPACK_NAMES,
+        datapacks: [...DATAPACK_NAMES, GUIDANCE_PACK],
+        mekoProof: store.proof ?? null,
         alerts: structuredClone(alerts),
         memories: await store.listMemories(),
         audit: structuredClone(gate.audit),
@@ -86,6 +87,9 @@ export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
       const onFile = p.allergy ?? c.allergy, learned = !onFile && answer ? answer : null;
       const facts = readFacts(c, learned ? { ...p, allergy: learned.title } : p, text);
       const found = findProblems(facts);
+      // The rules have already decided. Guidance and lessons only add context.
+      const guidance = new Map(), lessons = found.length ? await gate.lessons('checker', 'pharmacy', patientId) : [];
+      for (const rule of found) if (rule.url) guidance.set(rule.id, await gate.guide('checker', rule, patientId));
       const results = found.map(rule => {
         const before = memories.find(m => m.ruleId === rule.id);
         const waiting = alerts.find(a => a.patientId === patientId && a.ruleId === rule.id && a.update === text && a.status === 'waiting');
@@ -94,6 +98,8 @@ export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
           id: `A${alerts.length + 1}`, patientId, ruleId: rule.id, level: rule.level ?? 'alert', title: rule.title, reason: rule.reason,
           source: rule.source, url: rule.url, update: text, session: gate.session,
           status: before ? 'known' : 'waiting', memoryId: before?.id ?? null, note: before?.note ?? '',
+          guidance: guidance.get(rule.id) ?? null,
+          team: before ? null : lessons.find(l => l.ruleId === rule.id) ?? null,
           learned: learned && rule.id === 'R06' ? { gap, answer: learned } : null, // only this rule uses the allergy answer
           why: [
             { fact: `New information: ${text}`, from: 'what you entered' },
@@ -104,6 +110,7 @@ export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
               ? { fact: `Approved earlier, on ${before.approvedOn}`, from: `shared memory ${before.id}` }
               : { fact: 'No earlier approval for this patient and rule', from: 'shared memory' },
             { fact: `Rule ${rule.id}: ${rule.title}`, from: rule.url ? `our own rule, based on ${rule.source} information` : 'our own rule' },
+            ...(guidance.get(rule.id) ? [{ fact: `Guidance: ${guidance.get(rule.id).says}`, from: `guidance file ${guidance.get(rule.id).id}` }] : []),
           ],
         };
         alerts.push(alert);
@@ -195,6 +202,29 @@ export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
       return result;
     },
 
+    // Shares an approved alert as a lesson for every patient. It holds the rule only, never the patient.
+    async share({ alertId }) {
+      const alert = alerts.find(a => a.id === alertId);
+      if (!alert || alert.status !== 'approved') throw new Error('Approve the alert first');
+      if (alert.shared || alert.sharing) throw new Error('This lesson is already shared');
+      alert.sharing = true;
+      try {
+        const known = (await gate.lessons('pharmacist', 'pharmacy', alert.patientId)).find(l => l.ruleId === alert.ruleId);
+        alert.shared = (known ?? await gate.teach('pharmacist', 'pharmacy', { ruleId: alert.ruleId, title: alert.title, reason: alert.reason, approvedOn: today() }, alert.patientId)).id;
+      } finally { delete alert.sharing; }
+      return structuredClone(alert);
+    },
+
+    // Writes a handover note from the summary, saves it as a file and returns what was stored.
+    async handover({ patientId }) {
+      const s = await api.summary({ patientId });
+      const text = [`# Handover note: ${patientId}`, '', 'SYNTHETIC DATA. Not for clinical use.', '', `Written ${today()}, session ${gate.session}`, '',
+        ...s.lines.map(l => `- ${l.label}: ${l.text} (from ${l.from})`), '',
+        s.ask ? `Ask at this visit: ${s.ask.title} (shared memory ${s.ask.id})` : 'No open questions.', '',
+        ...(s.memories.length ? ['Approved alerts:', ...s.memories.map(m => `- ${m.title}. ${m.reason} Approved ${m.approvedOn} (shared memory ${m.id})`)] : ['No approved alerts.']), ''].join('\n');
+      return gate.file('summary', 'clinical', patientId, `handover-${patientId}.md`, text);
+    },
+
     async explain({ alertId }) {
       needAi();
       const alert = alerts.find(a => a.id === alertId);
@@ -221,6 +251,7 @@ export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
       };
       const list = [];
       const shared = (m, kind) => ({ kind, actor: kind === 'gap' ? 'checker' : 'pharmacist', id: m.id, title: m.title, approvedOn: m.approvedOn, session: m.session, at: m.savedAt ?? null });
+      if (alert.team) list.push(shared(alert.team, 'lesson'));
       if (alert.learned) list.push(...[alert.learned.gap && shared(alert.learned.gap, 'gap'), shared(alert.learned.answer, 'answer')].filter(Boolean));
       if (alert.status === 'known' && memory) {
         if (memory.checked) list.push(await turn({ actor: 'checker', datapack: 'pharmacy', session: memory.session, ref: memory.checked }, 'check'));

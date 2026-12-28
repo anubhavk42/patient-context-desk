@@ -41,6 +41,7 @@ header p{max-width:60ch;margin-top:8px}
   <div class="top"><div><h1>Patient Context Desk</h1><p>Three agents share one patient record. Each opens only the datapacks it is allowed to.</p></div>
   <span class="notice">Synthetic data. Not for clinical use.</span></div>
   <table id="board" aria-label="Which agent can open which datapack"></table>
+  <p id="proof" class="small" style="max-width:none" hidden></p>
 </div></header>
 <style>
 .bar{background:var(--tint);border-bottom:1px solid var(--line);padding-block:14px}
@@ -57,6 +58,7 @@ dl{display:grid;grid-template-columns:7.5em minmax(0,1fr);gap:8px 12px;margin:0}
 .trace ol>li::before{content:counter(s);position:absolute;left:-15px;top:-2px;width:28px;height:28px;border-radius:50%;background:var(--band);color:#fff;font-weight:700;display:grid;place-items:center;font-size:15px}
 .trace h4{margin:0;font-size:17px;line-height:1.3}.trace dl{grid-template-columns:4.6em minmax(0,1fr);gap:4px 12px;margin-top:6px}.trace ul{margin:0;padding-left:18px}
 .ask{border-left:4px solid var(--band)}.ask label{margin-top:10px}.ask select{width:auto;flex:1 1 190px}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;margin:10px 0 0;font:14px/1.5 ui-monospace,Menlo,monospace}
 details summary{cursor:pointer;min-height:32px;font-weight:700}ol{margin:6px 0 0;padding-left:22px}
 </style>
 <div class="bar"><div class="wrap in">
@@ -76,6 +78,7 @@ details summary{cursor:pointer;min-height:32px;font-weight:700}ol{margin:6px 0 0
     <h2 id="h-sum">Patient summary</h2>
     <div id="summary" class="stackup"></div>
     <div class="ai stackup" hidden><div><button id="write">Write summary with Gemini</button></div><div id="draft" aria-live="polite"></div></div>
+    <div><button id="handover">Save a handover note</button></div><div id="note" aria-live="polite"></div>
     <h2 style="margin-top:14px">Ask billing</h2>
     <div><label for="question">Question</label><select id="question"></select></div>
     <div class="ai" hidden><label for="own">Or ask in your own words</label><input id="own" maxlength="200" placeholder="Has the last bill been paid?"></div>

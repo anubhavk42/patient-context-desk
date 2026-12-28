@@ -1,6 +1,6 @@
 {
   "name": "patient-context-desk",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "private": true,
   "type": "module",
   "engines": {
@@ -10,6 +10,8 @@
     "setup": "node server/setup.js",
     "setup:gemini": "node server/setup-gemini.js",
     "upload": "node server/upload.js",
+    "setup:billing": "node server/setup-billing.js",
+    "guidance": "node server/upload.js --guidance",
     "start": "node server.js",
     "test": "node --test",
     "measure": "node server/measure.js"

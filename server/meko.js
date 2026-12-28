@@ -69,12 +69,14 @@ export class MekoClient {
   }
 }
 
-export async function findDatapacks(client, names) {
+// optional: names that may be missing. shared: also accept datapacks another account shared with this one.
+export async function findDatapacks(client, names, { optional = [], shared = false } = {}) {
   const conversation = await client.call('conversation_create', { agent_id: 'desk_setup', session_id: 'patient-context-desk-setup', title: 'Patient Context Desk setup' });
   const all = await client.call('datapack_list', { conversation_id: conversation.id });
   const ids = {};
-  for (const name of names) {
-    const match = all.filter(d => d.datapack_name === name && d.grant === 'owner');
+  for (const name of [...names, ...optional]) {
+    const match = all.filter(d => d.datapack_name === name && (shared || d.grant === 'owner'));
+    if (!match.length && optional.includes(name)) continue;
     if (match.length !== 1) throw new MekoError(match.length ? `More than one datapack is named ${name}` : `No datapack named ${name} in this Meko account`);
     ids[name] = match[0].datapack_id;
   }
@@ -116,28 +118,38 @@ export function parseRecord(datapack, patientId, text) {
   return { name, invoice, date, items, total: rupees('Total'), status: field('Status') };
 }
 
+export function parseGuidance(ruleId, text) {
+  if (!new RegExp(`\\b${ruleId}\\b`).test(text)) return null;
+  const part = (from, to) => text.match(new RegExp(`${from}\\W{0,3}:\\s*([\\s\\S]*?)\\s*(?:[-*•]\\s*)?(?:${to}\\W{0,3}:|$)`))?.[1].replace(/\s+/g, ' ').replace(/[\s*•-]+$/, '').trim();
+  const says = part('Guidance', 'What to check'), check = part('What to check', 'Source');
+  return says && check ? { says, check } : null;
+}
+
 const MARK = '\nDesk record: ';
 const saysWhat = m => (m.kind === 'gap' ? `Open question for patient ${m.patientId}: ${m.title}. ${m.reason} Found by the medicine checker.`
+  : m.kind === 'lesson' ? `Team lesson for any patient: ${m.title}. ${m.reason} A pharmacist approved this alert and shared it on ${m.approvedOn}.`
   : m.kind === 'answer' ? `Answer for patient ${m.patientId}: ${m.title}. Recorded by the pharmacist on ${m.approvedOn}.`
   : `Approved medicine alert for patient ${m.patientId}: ${m.title}. ${m.reason}${m.note ? ` Pharmacist's note: ${m.note}` : ''} Approved on ${m.approvedOn}.`);
 export const packMemory = m => `${saysWhat(m)}${MARK}${JSON.stringify(m)}`;
 export function unpackMemory(text) {
   const at = text?.lastIndexOf(MARK) ?? -1;
   if (at < 0) return null;
-  try { const m = JSON.parse(text.slice(at + MARK.length)); return m.patientId && m.ruleId ? m : null; } catch { return null; }
+  try { const m = JSON.parse(text.slice(at + MARK.length)); return (m.patientId || m.kind === 'lesson') && m.ruleId ? m : null; } catch { return null; }
 }
 
 export class MekoStore {
   mode = 'meko';
   waits = [700, 1300, 2000, 3000];
-  constructor(client, ids) {
-    this.client = client; this.ids = ids; this.run = randomUUID().slice(0, 8);
+  // clients: an agent can have its own Meko account, which Meko itself limits.
+  constructor(client, ids, clients = {}) {
+    this.client = client; this.clients = clients; this.guidance = new Map(); this.ids = ids; this.run = randomUUID().slice(0, 8);
     this.records = new Map(); this.conversations = new Map(); this.memories = [];
   }
+  as(actor) { return this.clients[actor] ?? this.client; }
   conversation(datapack, { actor, session }) {
     const key = `desk-${this.run}-${session}-${actor}-${datapack}`;
     if (!this.conversations.has(key)) {
-      const made = this.client.call('conversation_create', { agent_id: `desk_${actor}`, datapack_id: this.ids[datapack], session_id: key, title: `Patient Context Desk: ${actor}, session ${session}` })
+      const made = this.as(actor).call('conversation_create', { agent_id: `desk_${actor}`, datapack_id: this.ids[datapack], session_id: key, title: `Patient Context Desk: ${actor}, session ${session}` })
         .then(c => { if (!c.id) throw new MekoError('Meko did not start a conversation'); return c.id; });
       made.catch(() => this.conversations.delete(key));
       this.conversations.set(key, made);
@@ -154,7 +166,7 @@ export class MekoStore {
       const base = await this.base(datapack, ctx), name = DATAPACKS.clinical[patientId]?.name ?? '';
       let record, seen = [];
       for (const query of [`${patientId} ${name}`, patientId]) {
-        const { results } = await this.client.call('knowledgebase_search', { query, limit: 20, ...base });
+        const { results } = await this.as(ctx.actor).call('knowledgebase_search', { query, limit: 20, ...base });
         seen = (results ?? []).map(r => r.chunk_text ?? '');
         record = seen.map(t => parseRecord(datapack, patientId, t)).find(Boolean);
         if (record) break;
@@ -187,20 +199,72 @@ export class MekoStore {
   }
   async addTurn(datapack, { input, output, reasoning, plan, usage }, ctx) {
     const base = await this.base(datapack, ctx);
-    const saved = await this.client.call('conversation_add_message', { input, output, reasoning, plan, seed: randomUUID(), ...base });
-    if (usage?.total_tokens) await this.client.call('track_token_usage', { conversation_id: base.conversation_id, datapack_id: base.datapack_id, name: `desk_${ctx.actor}`, ...usage, ...(saved.message_id ? { message_id: saved.message_id } : {}) })
+    const saved = await this.as(ctx.actor).call('conversation_add_message', { input, output, reasoning, plan, seed: randomUUID(), ...base });
+    if (usage?.total_tokens) await this.as(ctx.actor).call('track_token_usage', { conversation_id: base.conversation_id, datapack_id: base.datapack_id, name: `desk_${ctx.actor}`, ...usage, ...(saved.message_id ? { message_id: saved.message_id } : {}) })
       .catch(e => { throw new MekoError(`the answer was saved, but not its token count (${e.message})`); });
     return { conversationId: base.conversation_id, messageId: saved.message_id ?? null };
   }
   // Reads a saved step back from Meko. A step saved moments ago can take a little while to appear.
   async getTurn(datapack, actor, { conversationId, messageId, says }, waits = this.waits) {
     for (let i = 0; ; i++) {
-      const c = await this.client.call('conversation_get', { conversation_id: conversationId, datapack_id: this.ids[datapack], agent_id: `desk_${actor}`, include_messages: true });
+      const c = await this.as(actor).call('conversation_get', { conversation_id: conversationId, datapack_id: this.ids[datapack], agent_id: `desk_${actor}`, include_messages: true });
       const m = (c.messages ?? []).find(x => (messageId ? (x.message_id ?? x.id) === messageId : says && String(x.output ?? '').includes(says)));
       if (m) return { input: m.input ?? '', output: m.output ?? '', reasoning: m.reasoning ?? '', plan: Array.isArray(m.plan) ? m.plan : [m.plan].filter(Boolean), at: Date.parse(m.created_at) || null, id: String(m.message_id ?? m.id ?? '').slice(0, 8) };
       if (i >= waits.length) return null;
       await new Promise(r => setTimeout(r, waits[i]));
     }
+  }
+  // Guidance does not change during the demo, so each rule is searched once.
+  async getGuidance({ id, title }, ctx) {
+    if (!this.ids.guidance) return null;
+    if (!this.guidance.has(id)) {
+      const { results } = await this.as(ctx.actor).call('knowledgebase_search', { query: `${id} ${title}`, limit: 10, ...await this.base('guidance', ctx) });
+      const hit = (results ?? []).map(r => ({ g: parseGuidance(id, r.chunk_text ?? ''), r })).find(x => x.g);
+      if (!hit) return null;
+      this.guidance.set(id, { ...hit.g, id: `${id}.md` });
+    }
+    return structuredClone(this.guidance.get(id));
+  }
+  // A lesson is saved, then moved to Meko's collective memory, which every agent of the datapack can use.
+  async addLesson(datapack, lesson, ctx) {
+    const base = await this.base(datapack, ctx), full = { ...lesson, savedAt: Date.now() };
+    const r = await this.client.call('memory_add', { text: packMemory(full), ...base });
+    const id = r.results?.[0]?.id;
+    if (!id) throw new MekoError('Meko did not save the lesson');
+    const p = await this.client.call('memory_promote', { memory_ids: [id], ...base });
+    if (p.not_found_ids?.length) throw new MekoError('Meko saved the lesson but could not share it yet');
+    return { ...full, id: id.slice(0, 8) };
+  }
+  async getLessons(datapack, ctx) {
+    const base = await this.base(datapack, ctx), found = [];
+    for (let page = 1, pages = 1; page <= pages; page++) {
+      const r = await this.client.call('memory_get_all', { ...base, promoted: true, page, page_size: 100 });
+      pages = r.total_pages ?? 1;
+      for (const m of r.promoted_memories ?? r.memories ?? []) { const l = unpackMemory(m.data ?? m.memory); if (l?.kind === 'lesson') found.push({ ...l, id: String(m.id).slice(0, 8) }); }
+    }
+    return found;
+  }
+  async saveFile(datapack, filename, text, ctx) {
+    const base = await this.base(datapack, ctx);
+    const put = await this.client.call('artifact_put', { filename, content_base64: Buffer.from(text).toString('base64'), content_type: 'text/markdown', ...base });
+    if (!put.content_hash) throw new MekoError('Meko did not save the file');
+    const got = await this.client.call('artifact_get', { content_hash: put.content_hash, ...base });
+    if (!got.content_base64) throw new MekoError('Meko saved the file but did not send it back');
+    return { id: put.content_hash.slice(0, 8), filename, text: Buffer.from(got.content_base64, 'base64').toString('utf8') };
+  }
+  // Asks Meko for datapacks this agent should not have, and reports who said no.
+  async probe(actor, datapacks) {
+    const client = this.clients[actor];
+    if (!client) return null;
+    const out = {};
+    for (const d of datapacks) {
+      try {
+        const c = await client.call('conversation_create', { agent_id: `desk_${actor}`, datapack_id: this.ids[d], session_id: `desk-${this.run}-probe-${d}`, title: 'Access check' });
+        const r = await client.call('knowledgebase_search', { query: 'patient', limit: 1, conversation_id: c.id, datapack_id: this.ids[d], agent_id: `desk_${actor}` });
+        out[d] = Array.isArray(r.results) ? 'open' : 'unknown';
+      } catch (e) { out[d] = /denied|access|not.?found|permission|forbidden/i.test(e.message) ? 'refused' : 'unknown'; }
+    }
+    return out;
   }
   async listMemories() { return structuredClone(this.memories); }
 }

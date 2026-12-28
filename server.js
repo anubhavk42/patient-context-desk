@@ -4,7 +4,7 @@ import { readFile } from 'node:fs/promises';
 import { extname, join, normalize, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createService, runTests } from './app/core/service.js';
-import { DATAPACK_NAMES } from './app/core/gateway.js';
+import { DATAPACK_NAMES, GUIDANCE_PACK } from './app/core/gateway.js';
 import { loadKey } from './server/env.js';
 import { Gemini } from './server/gemini.js';
 import { MekoClient, MekoStore, findDatapacks } from './server/meko.js';
@@ -30,6 +30,8 @@ export function makeServer(makeStore = () => undefined, ai = null, { publicHost 
     trace: (v, a) => v.service.api.trace(a),
     askBilling: (v, a) => v.service.api.askBilling(a),
     billing: (v, a) => v.service.api.billing(a),
+    share: (v, a) => v.service.api.share(a),
+    handover: (v, a) => v.service.api.handover(a),
     answer: (v, a) => v.service.api.answer(a),
     newSession: v => v.service.api.newSession(),
     runTests: () => runTests(),
@@ -73,14 +75,20 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const key = loadKey();
     let makeStore;
     if (key) {
-      const client = new MekoClient({ key });
+      const client = new MekoClient({ key }), optional = [GUIDANCE_PACK];
+      const clients = process.env.MEKO_BILLING_KEY ? { billing: new MekoClient({ key: process.env.MEKO_BILLING_KEY }) } : {};
+      const locked = [...DATAPACK_NAMES.filter(n => n !== 'billing'), GUIDANCE_PACK];
+      let proof = null;
+      const check = async (store, ids) => { proof = await store.probe('billing', locked.filter(n => ids[n])); if (proof) console.log(`Billing's own Meko account: ${Object.entries(proof).map(([d, r]) => `${d} ${r}`).join(', ')}`); };
       if (publicHost) {
-        const ids = await findDatapacks(client, [...DATAPACK_NAMES, 'meko_default_datapack']);
-        const files = new MekoStore(client, ids), scratch = Object.fromEntries(DATAPACK_NAMES.map(n => [n, ids.meko_default_datapack]));
-        makeStore = (visitor, turnAllowed) => new VisitorStore(files, client, scratch, visitor, turnAllowed);
+        const ids = await findDatapacks(client, [...DATAPACK_NAMES, 'meko_default_datapack'], { optional });
+        const files = new MekoStore(client, ids, clients), scratch = Object.fromEntries(DATAPACK_NAMES.map(n => [n, ids.meko_default_datapack]));
+        await check(files, ids);
+        makeStore = (visitor, turnAllowed) => Object.assign(new VisitorStore(files, client, scratch, visitor, turnAllowed), { proof });
       } else {
-        const ids = await findDatapacks(client, DATAPACK_NAMES);
-        makeStore = () => new MekoStore(client, ids);
+        const ids = await findDatapacks(client, DATAPACK_NAMES, { optional });
+        await check(new MekoStore(client, ids, clients), ids);
+        makeStore = () => Object.assign(new MekoStore(client, ids, clients), { proof });
       }
     }
     const { GEMINI_API_KEY, GEMINI_MODEL } = process.env;

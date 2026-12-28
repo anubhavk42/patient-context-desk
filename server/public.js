@@ -13,6 +13,10 @@ export class VisitorStore {
   }
   mine(list) { return list.filter(m => m.visitor === this.visitor); }
   getRecord(...a) { return this.files.getRecord(...a); }
+  getGuidance(...a) { return this.files.getGuidance(...a); }
+  addLesson(datapack, lesson, ctx) { return this.own.addLesson(datapack, { ...lesson, visitor: this.visitor }, ctx); }
+  async getLessons(...a) { return this.mine(await this.own.getLessons(...a)); }
+  saveFile(...a) { return this.own.saveFile(...a); }
   addMemory(datapack, memory, ctx) { return this.own.addMemory(datapack, { ...memory, visitor: this.visitor }, ctx); }
   async searchMemory(...a) { return this.mine(await this.own.searchMemory(...a)); }
   async listMemories() { return this.mine(await this.own.listMemories()); }

@@ -1,3 +1,5 @@
+import { GUIDANCE } from './guidance.js';
+
 // Where records and memories live. MemoryStore keeps everything in memory.
 // server/meko.js has a MekoStore with the same methods, used when there is an API key.
 export class MemoryStore {
@@ -17,6 +19,15 @@ export class MemoryStore {
   async searchMemory(datapack, patientId) {
     return structuredClone(this.memories.filter(m => m.datapack === datapack && m.patientId === patientId));
   }
+  async getGuidance({ id }) { return GUIDANCE[id] ? { ...GUIDANCE[id], id: `${id}.md` } : null; }
+  lessons = [];
+  async addLesson(datapack, lesson) {
+    const saved = { id: `L${this.lessons.length + 1}`, ...lesson };
+    this.lessons.push(saved);
+    return structuredClone(saved);
+  }
+  async getLessons() { return structuredClone(this.lessons); }
+  async saveFile(datapack, filename, text) { return { id: 'not in Meko', filename, text }; }
   async listMemories() {
     return structuredClone(this.memories);
   }

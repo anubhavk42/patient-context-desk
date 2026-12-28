@@ -1,17 +1,19 @@
 // Every read and write goes through here. An agent never touches the store itself.
 export const DATAPACK_NAMES = ['clinical', 'pharmacy', 'billing'];
+export const GUIDANCE_PACK = 'guidance'; // no patient data, so it is kept apart
 
+// files: an agent may save a file there.
 // gaps: an agent may save an open question there. It can never save an approval or an answer.
 export const ACCESS = {
-  summary:    { label: 'Patient summary',  read: ['clinical', 'pharmacy'], write: [], gaps: [] },
-  checker:    { label: 'Medicine checker', read: ['clinical', 'pharmacy'], write: [], gaps: ['pharmacy'] },
+  summary:    { label: 'Patient summary',  read: ['clinical', 'pharmacy'], write: [], gaps: [], files: ['clinical'] },
+  checker:    { label: 'Medicine checker', read: ['clinical', 'pharmacy', 'guidance'], write: [], gaps: ['pharmacy'] },
   billing:    { label: 'Billing',          read: ['billing'],              write: [], gaps: [] },
   pharmacist: { label: 'Pharmacist',       read: ['pharmacy'],             write: ['pharmacy'], gaps: [] },
 };
 
 export class AccessDenied extends Error {
   constructor(actor, action, datapack) {
-    super(`${ACCESS[actor]?.label ?? actor} may not ${action === 'gaps' ? 'save questions in' : action} the ${datapack} datapack`);
+    super(`${ACCESS[actor]?.label ?? actor} may not ${{ gaps: 'save questions in', files: 'save files in' }[action] ?? action} the ${datapack} datapack`);
     this.name = 'AccessDenied';
   }
 }
@@ -27,7 +29,7 @@ export class Gateway {
     this.audit.push({ n: this.audit.length + 1, at: Date.now(), session: this.session, actor, action, datapack, patientId, allowed, detail });
   }
   guard(actor, mode, action, datapack, patientId) {
-    const allowed = Object.hasOwn(ACCESS, actor) && ACCESS[actor][mode].includes(datapack);
+    const allowed = Object.hasOwn(ACCESS, actor) && (ACCESS[actor][mode] ?? []).includes(datapack);
     if (!allowed) {
       this.log(actor, action, datapack, patientId, false, 'Refused before any data was read');
       throw new AccessDenied(actor, mode, datapack);
@@ -50,6 +52,37 @@ export class Gateway {
     this.guard(actor, 'write', 'Save memory', datapack, memory.patientId);
     const saved = await this.store.addMemory(datapack, memory, this.ctx(actor));
     this.log(actor, 'Save memory', datapack, memory.patientId, true, `Saved as ${saved.id}`);
+    return saved;
+  }
+  // Finds the written guidance behind a rule. Missing guidance never hides an alert.
+  async guide(actor, rule, patientId) {
+    this.guard(actor, 'read', 'Read guidance', GUIDANCE_PACK, patientId);
+    if (!this.store.getGuidance) return null;
+    let found = null, detail = 'No guidance found';
+    try { found = await this.store.getGuidance(rule, this.ctx(actor)); if (found) detail = `Guidance for ${rule.id} returned`; } catch (e) { detail = `Problem: ${e.message}`; }
+    this.log(actor, 'Read guidance', GUIDANCE_PACK, patientId, true, detail);
+    return found;
+  }
+  // Lessons are about a rule, never about a patient.
+  async lessons(actor, datapack, patientId) {
+    this.guard(actor, 'read', 'Read team lessons', datapack, patientId);
+    if (!this.store.getLessons) return [];
+    let found = [], detail;
+    try { found = await this.store.getLessons(datapack, this.ctx(actor)); detail = `${found.length} found`; } catch (e) { detail = `Problem: ${e.message}`; }
+    this.log(actor, 'Read team lessons', datapack, patientId, true, detail);
+    return found;
+  }
+  async teach(actor, datapack, lesson, patientId) {
+    this.guard(actor, 'write', 'Share team lesson', datapack, patientId);
+    const saved = await this.store.addLesson(datapack, { ...lesson, kind: 'lesson' }, this.ctx(actor));
+    this.log(actor, 'Share team lesson', datapack, patientId, true, `Shared as ${saved.id}, without patient details`);
+    return saved;
+  }
+  // Saves a file, then reads it back, so what is shown is what was stored.
+  async file(actor, datapack, patientId, filename, text) {
+    this.guard(actor, 'files', 'Save file', datapack, patientId);
+    const saved = await this.store.saveFile(datapack, filename, text, this.ctx(actor));
+    this.log(actor, 'Save file', datapack, patientId, true, `${filename} saved as ${saved.id}`);
     return saved;
   }
   async noteGap(actor, datapack, gap) {

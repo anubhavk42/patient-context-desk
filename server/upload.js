@@ -1,15 +1,16 @@
 // npm run upload: sends the 30 made-up patient files to their datapacks. Safe to run again.
+// npm run guidance: makes the guidance datapack if needed and sends the medicine guidance to it.
 import { createHash } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { loadKey } from './env.js';
 import { MekoClient, findDatapacks } from './meko.js';
-import { DATAPACK_NAMES } from '../app/core/gateway.js';
+import { DATAPACK_NAMES, GUIDANCE_PACK } from '../app/core/gateway.js';
 
 const sleep = ms => new Promise(r => setTimeout(r, ms));
 const FILES = new URL('../meko-files/', import.meta.url);
 
-export async function uploadAll({ key, mcpUrl, api = 'https://api.mekodata.ai/api/v1', pause = 1100, tries = 40, log = console.log }) {
+export async function uploadAll({ key, mcpUrl, api = 'https://api.mekodata.ai/api/v1', pause = 1100, tries = 40, log = console.log, packs = DATAPACK_NAMES }) {
   // Meko allows 60 API calls a minute, so calls are spaced out.
   const rest = async (method, path, body) => {
     await sleep(pause);
@@ -22,11 +23,11 @@ export async function uploadAll({ key, mcpUrl, api = 'https://api.mekodata.ai/ap
     if (!res.ok || reply.error) throw new Error(`Meko: ${reply.error?.message ?? `error ${res.status}`}`);
     return reply.data ?? reply;
   };
-  const ids = await findDatapacks(new MekoClient({ key, ...(mcpUrl ? { url: mcpUrl } : {}) }), DATAPACK_NAMES);
+  const ids = await findDatapacks(new MekoClient({ key, ...(mcpUrl ? { url: mcpUrl } : {}) }), packs);
   const waiting = [];
-  for (const datapack of DATAPACK_NAMES) {
+  for (const datapack of packs) {
     const dir = new URL(`${datapack}/`, FILES), base = `/datapacks/${encodeURIComponent(ids[datapack])}/knowledge-bases`;
-    for (const filename of (await readdir(dir)).filter(f => /^P\d+\.md$/.test(f)).sort()) {
+    for (const filename of (await readdir(dir)).filter(f => /^[PR]\d+\.md$/.test(f)).sort()) {
       const bytes = await readFile(new URL(filename, dir));
       const link = await rest('POST', `${base}/upload-url`, { filename, size: bytes.length, content_hash: createHash('sha256').update(bytes).digest('hex') });
       if (!link.already_uploaded) {
@@ -51,8 +52,23 @@ export async function uploadAll({ key, mcpUrl, api = 'https://api.mekodata.ai/ap
   log(`Done. All ${total} files are ready.\nNext: npm start`);
   return total;
 }
+// Meko can take a little while to get a new datapack ready.
+export async function makeGuidancePack(client, { wait = 5000, tries = 24, log = console.log } = {}) {
+  if ((await findDatapacks(client, [], { optional: [GUIDANCE_PACK] }))[GUIDANCE_PACK]) return;
+  log('Making the guidance datapack in Meko...');
+  const c = await client.call('conversation_create', { agent_id: 'desk_setup', session_id: 'patient-context-desk-setup', title: 'Patient Context Desk setup' });
+  await client.call('datapack_create', { name: GUIDANCE_PACK, conversation_id: c.id });
+  for (let i = 0; i < tries; i++) {
+    if ((await findDatapacks(client, [], { optional: [GUIDANCE_PACK] }))[GUIDANCE_PACK]) return;
+    await sleep(wait);
+  }
+  throw new Error('Meko has not finished making the datapack. Wait a few minutes and run this again');
+}
+
 if (process.argv[1] === fileURLToPath(import.meta.url)) {
   const key = loadKey();
-  try { if (!key) throw new Error('Run this first: npm run setup'); await uploadAll({ key }); }
+  try { if (!key) throw new Error('Run this first: npm run setup'); 
+    if (process.argv.includes('--guidance')) { await makeGuidancePack(new MekoClient({ key })); await uploadAll({ key, packs: [GUIDANCE_PACK] }); } else await uploadAll({ key });
+  }
   catch (e) { console.error(`Upload did not finish. ${e.message}`); process.exitCode = 1; }
 }

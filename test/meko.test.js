@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { DATAPACKS } from '../app/core/data.js';
+import { GUIDANCE } from '../app/core/guidance.js';
 import { DATAPACK_NAMES } from '../app/core/gateway.js';
 import { createService } from '../app/core/service.js';
 import { MekoClient, MekoStore, findDatapacks, parseRecord } from '../server/meko.js';
@@ -12,20 +13,24 @@ import { measure, report } from '../server/measure.js';
 import { makeServer } from '../server.js';
 import { VisitorStore } from '../server/public.js';
 import { request } from 'node:http';
-import { uploadAll } from '../server/upload.js';
+import { makeGuidancePack, uploadAll } from '../server/upload.js';
 
 const KEY = 'mko_tkn_test';
 // Meko moves a Markdown heading into a "Section:" line above the text.
 const asStored = (text, file) => text.replace(/^# (.+)\n+/, `Document: ${file.replace('.md', '')}\nSection: $1\n\n`);
 async function fakeMeko({ sse = false } = {}) {
-  const docs = { clinical: [], pharmacy: [], billing: [] }, memories = [], conversations = new Map(), calls = [], tickets = new Map(), usageRows = [];
+  const docs = { clinical: [], pharmacy: [], billing: [], guidance: [] }, promoted = [], files = new Map(), packs = ['clinical', 'pharmacy', 'billing', 'meko_default_datapack'], memories = [], conversations = new Map(), calls = [], tickets = new Map(), usageRows = [];
   let live = randomUUID(), base, leaked = false, turnCount = 0;
   const tools = {
     conversation_create: a => { if (!conversations.has(a.session_id)) conversations.set(a.session_id, { id: randomUUID().replaceAll('-', ''), agent_id: a.agent_id, dp: a.datapack_id }); return conversations.get(a.session_id); },
-    datapack_list: () => ['clinical', 'pharmacy', 'billing', 'meko_default_datapack'].map(n => ({ datapack_id: `id-${n}`, datapack_name: n, grant: 'owner' })),
+    datapack_list: (a, who) => packs.filter(n => who === 'owner' || n === 'billing').map(n => ({ datapack_id: `id-${n}`, datapack_name: n, grant: who === 'owner' ? 'owner' : 'contributor' })),
+    datapack_create: a => { packs.push(a.name); return { datapack_id: `id-${a.name}`, name: a.name }; },
+    memory_promote: a => { const out = { inserted_ids: [], updated_ids: [], not_found_ids: [] }; for (const id of a.memory_ids) { const i = memories.findIndex(m => m.id === id); if (i < 0) out.not_found_ids.push(id); else { promoted.push(...memories.splice(i, 1)); out.inserted_ids.push(id); } } return out; },
+    artifact_put: a => { const h = createHash('sha256').update(Buffer.from(a.content_base64, 'base64')).digest('hex'); files.set(h, a); return { content_hash: h, filename: a.filename }; },
+    artifact_get: a => ({ ...files.get(a.content_hash), content_hash: a.content_hash }),
     knowledgebase_search: a => ({ results: [...docs[a.datapack_id.slice(3)]].reverse().map(t => ({ chunk_text: t })) }),
     memory_add: a => { const m = { id: randomUUID(), data: a.text, dp: a.datapack_id }; memories.unshift(m); return { results: [{ id: m.id }] }; },
-    memory_get_all: a => { const all = memories.filter(m => m.dp === a.datapack_id), n = 1; return { memories: all.slice((a.page - 1) * n, a.page * n), total_pages: Math.ceil(all.length / n) }; },
+    memory_get_all: a => { if (a.promoted) return { promoted_memories: promoted.filter(m => m.dp === a.datapack_id), total_pages: 1 }; const all = memories.filter(m => m.dp === a.datapack_id), n = 1; return { memories: all.slice((a.page - 1) * n, a.page * n), total_pages: Math.ceil(all.length / n) }; },
     conversation_add_message: a => {
       const c = [...conversations.values()].find(x => x.id === a.conversation_id);
       if (!(c?.agent_id === a.agent_id && c.dp === a.datapack_id)) return { error: 'agent_id_mismatch', detail: 'x' };
@@ -48,14 +53,17 @@ async function fakeMeko({ sse = false } = {}) {
       assert.deepEqual([...form.keys()], ['key', 'file']);
       const f = form.get('file'); docs[t.dp].push(asStored(await f.text(), f.name)); t.done = true; return out(204, null);
     }
-    if (req.headers.authorization !== `Bearer ${KEY}`) return out(401, {});
+    const who = { [`Bearer ${KEY}`]: 'owner', 'Bearer mko_tkn_billing': 'billing' }[req.headers.authorization];
+    if (!who) return out(401, {});
     if (req.url === '/mcp') {
       const m = JSON.parse(raw);
       if (m.method === 'initialize') return out(200, { jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-06-18' } }, { 'mcp-session-id': live });
       if (req.headers['mcp-session-id'] !== live) return out(404, {});
       if (m.id === undefined) return out(202, null);
       calls.push({ name: m.params.name, args: m.params.arguments });
-      const reply = { jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: JSON.stringify(tools[m.params.name](m.params.arguments)) }] } };
+      const dpId = m.params.arguments.datapack_id, denied = who !== 'owner' && dpId && dpId !== 'id-billing';
+      calls.at(-1).who = who;
+      const reply = { jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: JSON.stringify(denied ? { error: 'datapack_access_denied', detail: 'You do not have access to this datapack' } : tools[m.params.name](m.params.arguments, who)) }] } };
       if (!sse) return out(200, reply);
       res.writeHead(200, { 'content-type': 'text/event-stream' }); return res.end(`event: message\ndata: ${JSON.stringify(reply)}\n\n`);
     }
@@ -70,7 +78,7 @@ async function fakeMeko({ sse = false } = {}) {
   });
   await new Promise(r => srv.listen(0, '127.0.0.1', r));
   base = `http://127.0.0.1:${srv.address().port}`;
-  return { base, docs, memories, calls, conversations, usageRows, expire: () => { live = randomUUID(); }, leaked: () => leaked, close: () => { srv.closeAllConnections(); srv.close(); } };
+  return { base, docs, promoted, files, memories, calls, conversations, usageRows, expire: () => { live = randomUUID(); }, leaked: () => leaked, close: () => { srv.closeAllConnections(); srv.close(); } };
 }
 
 test('every patient file reads back exactly as the app data', async () => {
@@ -91,7 +99,7 @@ for (const sse of [false, true]) test(`full story through Meko (${sse ? 'event s
   try {
     const opts = { key: KEY, mcpUrl: `${m.base}/mcp`, api: `${m.base}/api`, pause: 0, log() {} };
     assert.equal(await uploadAll(opts), 30); assert.equal(await uploadAll(opts), 30);
-    assert.deepEqual(Object.values(m.docs).map(d => d.length), [10, 10, 10]);
+    assert.deepEqual(Object.values(m.docs).map(d => d.length), [10, 10, 10, 0]);
     assert.equal(m.leaked(), false);
     const start = async () => { const c = new MekoClient({ key: KEY, url: `${m.base}/mcp` }); return createService(new MekoStore(c, await findDatapacks(c, DATAPACK_NAMES))).api; };
     let api = await start();
@@ -180,6 +188,41 @@ test('one agent asks, a person answers, another agent catches what it could not 
     const other = (await api.check({ patientId: 'P09', update: 'New medicine: ibuprofen' })).alerts;
     assert.deepEqual(other.map(a => [a.ruleId, a.learned]), [['R10', null]], 'no credit when the answer played no part');
     assert.equal((await api.check({ patientId: 'P06', update })).alerts.some(a => a.learned), false, 'answers stay with their patient');
+  } finally { m.close(); }
+});
+test('guidance, team lessons and handover notes live in Meko, and billing has its own account', async () => {
+  const m = await fakeMeko();
+  try {
+    const opts = { key: KEY, mcpUrl: `${m.base}/mcp`, api: `${m.base}/api`, pause: 0, log() {} }, client = new MekoClient({ key: KEY, url: `${m.base}/mcp` });
+    await uploadAll(opts);
+    const update = 'New medicine: amoxicillin 500 mg three times daily';
+    const start = async () => createService(new MekoStore(client, await findDatapacks(client, DATAPACK_NAMES, { optional: ['guidance'] }), { billing: new MekoClient({ key: 'mko_tkn_billing', url: `${m.base}/mcp` }) }));
+    let { api } = await start();
+    assert.equal((await api.check({ patientId: 'P06', update })).alerts[0].guidance, null, 'alerts work before the guidance is there');
+    await makeGuidancePack(client, { wait: 0, log() {} }); await makeGuidancePack(client, { wait: 0, log() {} });
+    assert.equal(await uploadAll({ ...opts, packs: ['guidance'] }), 9);
+    let gate; ({ api, gate } = await start());
+    for (const [id, g] of Object.entries(GUIDANCE)) assert.deepEqual(await gate.guide('checker', { id, title: '' }, 'P01'), { ...g, id: `${id}.md` });
+    await assert.rejects(gate.guide('billing', { id: 'R01' }, 'P01'), { name: 'AccessDenied' });
+
+    const a = (await api.check({ patientId: 'P06', update })).alerts[0];
+    assert.equal(a.guidance.says, GUIDANCE.R06.says); assert.ok(a.why.some(w => w.from === 'guidance file R06.md')); assert.equal(a.team, null);
+    await assert.rejects(api.share({ alertId: a.id }), /Approve the alert first/);
+    await api.decide({ alertId: a.id, approve: true, note: 'private note' });
+    assert.ok((await api.share({ alertId: a.id })).shared); await assert.rejects(api.share({ alertId: a.id }), /already shared/);
+    assert.equal(m.promoted.length, 1); assert.doesNotMatch(m.promoted[0].data, /P06|Meera|Iyer|private/);
+    const b = (await api.check({ patientId: 'P09', update: `${update}. Allergic to penicillin` })).alerts[0];
+    assert.equal(b.ruleId, 'R06'); assert.equal(b.status, 'waiting', 'a lesson never approves anything'); assert.ok(b.team);
+    assert.equal((await api.trace({ alertId: b.id })).steps[0].kind, 'lesson');
+    assert.equal((await api.summary({ patientId: 'P09' })).memories.length, 0);
+
+    const f = await api.handover({ patientId: 'P06' });
+    assert.match(f.text, /Meera Iyer/); assert.match(f.text, /Penicillin allergy with amoxicillin/); assert.equal(m.files.size, 1);
+    await assert.rejects(gate.file('billing', 'clinical', 'P06', 'x', 'y'), { name: 'AccessDenied' });
+
+    assert.equal((await api.billing({ patientId: 'P06', question: 'due' })).ok, true);
+    assert.ok(m.calls.filter(c => c.name === 'knowledgebase_search' && c.args.datapack_id === 'id-billing').every(c => c.who === 'billing'));
+    assert.deepEqual(await gate.store.probe('billing', ['clinical', 'pharmacy', 'guidance', 'billing']), { clinical: 'refused', pharmacy: 'refused', guidance: 'refused', billing: 'open' });
   } finally { m.close(); }
 });
 test('only the checker may save questions, and only the pharmacist may answer', async () => {

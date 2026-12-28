@@ -47,6 +47,9 @@ function draw() {
     const open = state.access[a].read.includes(d), n = state.audit.filter(x => x.actor === a && x.datapack === d).length;
     return `<td class="${open ? '' : 'shut'}"><span class="${open ? 'yes' : 'no'}">${open ? 'Open' : 'Locked'}</span><span class="count">${n} ${open ? (n === 1 ? 'use' : 'uses') : 'refused'}</span></td>`;
   }).join('')}</tr>`).join('')}</tbody>`;
+  const proof = state.mekoProof && Object.entries(state.mekoProof);
+  $('proof').hidden = !proof;
+  if (proof) $('proof').textContent = proof.every(([, r]) => r === 'refused') ? `Two locks: this app refuses first, and Meko refuses too. The billing agent has its own Meko account. When this server started, Meko refused it ${proof.map(([d]) => d).join(', ').replace(/, (?=[^,]*$)/, ' and ')}.` : `Meko's own check of the billing account: ${proof.map(([d, r]) => `${d} ${r}`).join(', ')}.`;
   $('publicnote').hidden = !state.public;
   $('session').textContent = `Session ${state.session}. ${state.memories.length} saved ${state.memories.length === 1 ? 'memory' : 'memories'}. ${state.mode === 'meko' ? 'Connected to Meko. Reset does not delete saved memories.' : 'Running without Meko.'}`;
   $('result').innerHTML = outcome === null ? '' : outcome === 'flagged' ? shown.map(id => alertCard(state.alerts.find(a => a.id === id))).join('')
@@ -56,7 +59,7 @@ function draw() {
   $('audit').innerHTML = state.audit.length ? `<table><thead><tr><th>Time</th><th>Session</th><th>Who</th><th>Action</th><th>Datapack</th><th>Patient</th><th>Result</th></tr></thead><tbody>${state.audit.slice(-60).reverse().map(x => `<tr><td>${esc(new Date(x.at).toLocaleTimeString())}</td><td>${x.session}</td><td>${esc(state.access[x.actor]?.label ?? x.actor)}</td><td>${esc(x.action)}</td><td>${esc(x.datapack)}</td><td>${esc(x.patientId)}</td><td><span class="${x.allowed ? 'yes' : 'no'}">${x.allowed ? 'Allowed' : 'Refused'}</span>. ${esc(x.detail)}</td></tr>`).join('')}</tbody></table>${state.audit.length > 60 ? `<p class="small soft">Showing the latest 60 of ${state.audit.length}.</p>` : ''}` : '<p>No activity yet.</p>';
 }
 
-const STEP = { check: 'checked the change', decision: 'reviewed the alert', memory: 'Saved to shared memory', reuse: 'found the earlier approval', explain: 'explained the alert', gap: 'Medicine checker shared an open question', answer: 'Pharmacist recorded the answer' };
+const STEP = { check: 'checked the change', decision: 'reviewed the alert', memory: 'Saved to shared memory', reuse: 'found the earlier approval', explain: 'explained the alert', gap: 'Medicine checker shared an open question', answer: 'Pharmacist recorded the answer', lesson: 'Team lesson from an earlier approval' };
 const when = at => (at ? new Date(at).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : 'time not recorded');
 function traceView(t) {
   const from = t.mode !== 'meko' ? 'Running without Meko, so these steps come from this app.'
@@ -75,12 +78,15 @@ function alertCard(a) {
   const status = { waiting: a.level === 'warning' ? 'Warning, waiting for pharmacist' : 'Alert, waiting for pharmacist', approved: `Approved and saved as ${a.memoryId}`, rejected: 'Rejected and not saved', known: `Already approved earlier, from memory ${a.memoryId}` }[a.status];
   return `<article class="label ${a.status === 'waiting' ? 'hot' : 'saved'}"><div><p class="${a.status === 'waiting' ? 'no' : 'yes'}">${esc(status)}</p><h3>${esc(a.title)}</h3></div>
   <p>${esc(a.reason)} ${a.url ? `<a href="${esc(a.url)}" target="_blank" rel="noopener">Source: ${esc(a.source)}</a>` : `Source: ${esc(a.source)}`}</p>
+  ${a.guidance ? `<div class="memory"><p><b>Guidance.</b> ${esc(a.guidance.says)}</p><p><b>Check.</b> ${esc(a.guidance.check)}</p><p class="small soft">From ${esc(a.guidance.id)} in the guidance datapack. In our own words.</p></div>` : ''}
+  ${a.team ? `<p class="memory">Your team approved this same alert before and shared it on ${esc(a.team.approvedOn)} (${esc(a.team.id)}). You still decide for this patient.</p>` : ''}
   ${a.asked ? `<p class="memory">The checker saved this as an open question (${esc(a.asked)}). The summary agent will ask it at the next visit.</p>` : ''}
   ${a.learned ? `<p class="memory">Caught because of a shared answer. The patient's file is still blank, but the pharmacist recorded “${esc(a.learned.answer.title)}” (${esc(a.learned.answer.id)}).</p>` : ''}
   ${a.note ? `<p>Pharmacist's note: ${esc(a.note)}</p>` : ''}
   <details><summary>Why was this raised?</summary><ol>${a.why.map(w => `<li>${esc(w.fact)} <span class="soft">(${esc(w.from)})</span></li>`).join('')}</ol></details>
   ${a.explanation ? draft(a.explanation) : state.ai ? `<div><button data-explain="${a.id}">Explain with Gemini</button></div>` : ''}
   ${a.status === 'waiting' ? `<div ${state.public ? 'hidden' : ''}><label for="note-${a.id}">Pharmacist's note (optional)</label><textarea id="note-${a.id}" rows="2" maxlength="300"></textarea></div><div class="row"><button class="main" data-decide="yes" data-id="${a.id}">Approve and remember</button><button data-decide="no" data-id="${a.id}">Reject</button></div>` : ''}
+  ${a.status === 'approved' ? (a.shared ? `<p class="memory">Shared with the team as a lesson (${esc(a.shared)}). It holds no patient details.</p>` : `<div><button data-share="${a.id}">Share as a team lesson</button><p class="small soft">Shares the rule only, with no patient details. It cannot be undone.</p></div>`) : ''}
   <div><button data-trace="${a.id}">${traces[a.id] ? 'Refresh this trace' : 'Trace this decision'}</button></div>
   ${traces[a.id] ? traceView(traces[a.id]) : ''}</article>`;
 }
@@ -99,7 +105,7 @@ async function openPatient() {
   const first = mine.find(c => /ibuprofen/.test(c.update)) ?? mine[0];
   $('preset').value = first.id;
   $('update').value = first.update;
-  outcome = null; shown = []; $('answer').textContent = ''; $('draft').innerHTML = ''; $('own').value = '';
+  outcome = null; shown = []; $('answer').textContent = ''; $('draft').innerHTML = ''; $('note').innerHTML = ''; $('own').value = '';
   await loadSummary();
 }
 
@@ -113,6 +119,8 @@ $('check').onclick = () => act(async () => {
 $('result').onclick = e => {
   const x = e.target.closest('[data-explain]');
   if (x) return act(async () => { delete traces[x.dataset.explain]; await call('explain', { alertId: x.dataset.explain }); });
+  const h = e.target.closest('[data-share]');
+  if (h) return act(() => call('share', { alertId: h.dataset.share }));
   const t = e.target.closest('[data-trace]');
   if (t) return act(async () => { traces[t.dataset.trace] = await call('trace', { alertId: t.dataset.trace }); });
   const b = e.target.closest('[data-decide]');
@@ -133,6 +141,10 @@ $('ask').onclick = () => act(async () => {
   $('answer').textContent = r.text; $('answer').className = r.ok ? '' : 'no';
 });
 $('write').onclick = () => act(async () => { $('draft').innerHTML = draft(await call('write', { patientId: patient() })); });
+$('handover').onclick = () => act(async () => {
+  const f = await call('handover', { patientId: patient() });
+  $('note').innerHTML = `<div class="memory"><p><b>${esc(f.filename)}</b> <span class="small soft">${state.mode === 'meko' ? `Saved in Meko as file ${esc(f.id)}, then read back` : 'Shown here only. Meko is not connected'}</span></p><pre>${esc(f.text)}</pre></div>`;
+});
 $('newsession').onclick = () => act(async () => { await call('newSession'); await openPatient(); });
 $('reset').onclick = () => act(async () => { await call('reset'); traces = {}; state = await call('state'); $('patient').value = 'P01'; await openPatient(); });
 $('run').onclick = () => act(async () => {

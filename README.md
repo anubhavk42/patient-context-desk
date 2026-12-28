@@ -21,7 +21,9 @@ With Meko, create datapacks named `clinical`, `pharmacy` and `billing`, then:
 ```sh
 npm run setup    # asks for your API key and tests it
 npm run upload   # sends the 30 made-up patient files
+npm run guidance   # makes a guidance datapack and sends the medicine guidance
 npm run setup:gemini   # optional: lets Gemini write summaries
+npm run setup:billing  # optional: gives the billing agent its own Meko account
 npm start
 ```
 
@@ -33,10 +35,12 @@ Open http://localhost:3000. Run the tests with `npm test`.
 
 | Meko feature | Use |
 |---|---|
-| Datapacks | clinical, pharmacy, billing |
-| Knowledge base | One file per patient in each datapack |
+| Datapacks | clinical, pharmacy, billing, guidance |
+| Knowledge base | One file per patient in each patient datapack, and one guidance file for each sourced medicine rule |
 | Memory | Alerts a pharmacist approved, open questions from the checker, and the answers |
 | Conversations | What each agent and the pharmacist did, and why. **Trace this decision** reads these steps back |
+| Collective memory | Team lessons a pharmacist chose to share: the rule only, with no patient details |
+| Artifacts | Handover notes, saved and then read back |
 | Token tracking | Gemini tokens used for each answer |
 
 ## How it fits together
@@ -57,7 +61,9 @@ flowchart LR
   L --> C[Check against the record]
 ```
 
-The gateway enforces access in this app, before any call to Meko. One Meko key can open all the datapacks, so the key stays on the server and no agent ever gets it. A real system should also give each agent its own Meko access.
+The gateway enforces access in this app, before any call to Meko. A Meko key opens everything its account can open, so keys stay on the server and no agent ever gets one.
+
+**A second lock in Meko (optional).** Make a second Meko account, invite it to the `billing` datapack only, as a member, and run `npm run setup:billing`. The billing agent then reads with that account. The command asks Meko for the other datapacks with that key, and saves the key only if Meko refuses all of them. The server repeats this check when it starts and shows the result.
 
 ## Agents that build on each other
 
@@ -107,6 +113,7 @@ This is a small test on made-up patients, with a script playing the pharmacist. 
 - `app/core/writer.js`: Gemini's instructions and the check on its drafts
 - `meko-files/`: the made-up patient files to upload
 - `app/core/rules.js`: the medicine rules
+- `app/core/guidance.js`, `meko-files/guidance/`: short guidance in our own words, from the source named in each rule
 - `app/core/service.js`: what each agent does
 - `app/core/cases.js`: test answers; never upload this to Meko
 - `server.js`: the local server
@@ -119,6 +126,7 @@ By default the server answers only on this computer. To host a public demo, set 
 |---|---|
 | `PUBLIC_HOST` | The demo's address, without `https://` |
 | `MEKO_API_KEY` | Your Meko key |
+| `MEKO_BILLING_KEY` | Optional: the billing agent's own Meko key |
 | `GEMINI_API_KEY`, `GEMINI_MODEL` | Your Gemini key and model |
 
 Each visitor then gets a separate session. Their approvals go to `meko_default_datapack`, not the demo datapacks. Daily limits are in `server/public.js`. The counts restart when the server restarts, so also watch your usage pages.
