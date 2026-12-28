@@ -4,6 +4,8 @@ A prototype where three agents share made-up patient records, and each agent ope
 
 **Synthetic data. Not for clinical use.** The project's pharmacist checked the medicine rules on 28 December 2026. They cover only a few examples and are not a full interaction checker.
 
+**[Open the live demo](https://patient-context-desk.onrender.com).** It runs on a free server that sleeps when nobody is using it, so the first load can take about a minute.
+
 ## Run it
 
 You need [Node.js](https://nodejs.org) 22 or later. There is nothing else to install.
@@ -41,11 +43,25 @@ Open http://localhost:3000. Run the tests with `npm test`.
 
 Eleven fixed rules decide every medicine alert. Gemini never does. It writes the pre-visit summary, explains alerts, and lets the billing agent choose which datapack to ask for. The gateway can still refuse.
 
-Each draft is checked before it is shown. If it contains a number or a recognised medicine that is not in the record, gives advice, or leaves out a medicine, the app shows the record instead. The check cannot catch every mistake in wording.
+Each draft is checked before it is shown. If it contains a number or a recognised medicine that is not in the record, gives advice, or leaves out a medicine, the app shows the record instead. It does the same if Gemini is still busy after three tries. The check cannot catch every mistake in wording.
 
 ## Measuring shared memory
 
 `npm run measure` compares the app with and without shared memory and saves `results.json`. A script plays the pharmacist and approves 11 planted alerts. A new session then meets the same 11 changes. It also compares Gemini's input tokens when it gets one patient's record and approved alerts, or every file and the full approval log. Its test memories go to `meko_default_datapack`, not to the demo datapacks.
+
+Results on 28 December 2026, using Meko Cloud and `gemini-3.5-flash-lite`:
+
+| Measure | With shared memory | Without |
+|---|---|---|
+| Pharmacist asked again about the same 11 alerts | 0 | 11 |
+| Approved alerts shown by the summary agent | 11 | 0 |
+
+| Gemini summaries, 10 patients | One patient's record | Every file |
+|---|---|---|
+| Average input tokens | 205 | 1,449 |
+| Drafts that passed the record check | 10 of 10 | 10 of 10 |
+
+This is a small test on made-up patients, with a script playing the pharmacist. It does not show how the app would perform in a clinic.
 
 ## Files
 

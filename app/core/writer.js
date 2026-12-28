@@ -27,7 +27,12 @@ const RULES = 'Use only the facts below. Do not add medical knowledge, numbers, 
 export const clean = t => t.replace(/[*_#`]/g, '').replace(/\s+/g, ' ').trim();
 
 async function write(ai, task, facts, mustMention, fallback) {
-  const { text, usage } = await ai.send(`${task} ${RULES}\n\nFACTS\n${facts}`);
+  let reply;
+  try { reply = await ai.send(`${task} ${RULES}\n\nFACTS\n${facts}`); } catch (e) {
+    if (!e.busy) throw e;
+    return { by: 'record', text: fallback, note: 'Gemini is busy right now.' };
+  }
+  const { text, usage } = reply;
   const draft = clean(text), problem = findMismatch(draft, facts, mustMention);
   return problem ? { by: 'record', text: fallback, note: `Gemini's draft was not used because ${problem}.`, usage } : { by: 'gemini', text: draft, note: '', usage };
 }

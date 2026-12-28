@@ -4,9 +4,20 @@ export const MODELS = ['gemini-3.5-flash-lite', 'gemini-3.6-flash', 'gemini-3.8-
 
 export class GeminiError extends Error {}
 
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+
 export class Gemini {
-  constructor({ key, model, url = URL_ }) { this.key = key; this.model = model; this.url = url; }
+  // waits: how long to pause before each new try when Google is overloaded.
+  constructor({ key, model, url = URL_, waits = [1500, 4000] }) { this.key = key; this.model = model; this.url = url; this.waits = waits; }
   async send(input, tool) {
+    for (let i = 0; ; i++) {
+      try { return await this.sendOnce(input, tool); } catch (e) {
+        if (!e.busy || i >= this.waits.length) throw e;
+        await sleep(this.waits[i]);
+      }
+    }
+  }
+  async sendOnce(input, tool) {
     let res;
     try {
       res = await fetch(this.url, {
@@ -22,8 +33,9 @@ export class Gemini {
     const body = await res.json().catch(() => ({}));
     if (!res.ok) {
       const why = String(body.error?.message ?? '').replaceAll(this.key, '[key]').slice(0, 200);
-      const text = res.status === 429 ? 'Gemini has reached its free limit for now. Try again later' : `Gemini answered with error ${res.status}${why ? `: ${why}` : ''}`;
-      throw Object.assign(new GeminiError(text), { status: res.status });
+      const busy = res.status === 500 || res.status === 503;
+      const text = res.status === 429 ? 'Gemini has reached its free limit for now. Try again later' : busy ? 'Gemini is busy right now. Try again in a minute' : `Gemini answered with error ${res.status}${why ? `: ${why}` : ''}`;
+      throw Object.assign(new GeminiError(text), { status: res.status, busy });
     }
     if (body.status === 'failed' || body.status === 'incomplete') throw new GeminiError('Gemini did not finish its answer');
     const steps = body.steps ?? [], u = body.usage ?? {};

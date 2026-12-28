@@ -59,6 +59,18 @@ test('summary, explanation and billing with Gemini', async () => {
     await assert.rejects(api.write({ patientId: 'P01' }), /free limit/);
   } finally { g.close(); }
 });
+test('when Gemini is busy the app tries again, then shows the record', async () => {
+  let busy = 2;
+  const g = await fake(() => (busy-- > 0 ? { http: 503, error: { message: 'high demand' } } : says('Kamla Verma has no known allergies and takes warfarin 3 mg once daily.')));
+  try {
+    const { api } = createService(undefined, new Gemini({ key: 'good-key', model: 'm', url: g.url, waits: [1, 1] }));
+    assert.equal((await api.write({ patientId: 'P01' })).by, 'gemini'); assert.equal(g.seen.length, 3);
+    busy = 99;
+    const r = await api.write({ patientId: 'P01' });
+    assert.equal(r.by, 'record'); assert.match(r.text, /Warfarin 3 mg/); assert.match(r.note, /busy/); assert.equal(g.seen.length, 6);
+    await assert.rejects(api.askBilling({ patientId: 'P01', question: 'What is owed?' }), /busy right now/);
+  } finally { g.close(); }
+});
 test('without Gemini the new actions explain what to do', async () => {
   await assert.rejects(createService().api.write({ patientId: 'P01' }), /setup:gemini/);
 });
