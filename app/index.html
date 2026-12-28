@@ -1,0 +1,99 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Patient Context Desk</title>
+<meta name="claude:search" content="A working prototype where three software agents share made-up patient records with controlled access. You pick a patient, check a medicine change, approve or reject the alert, ask billing questions and read the audit log. White label panels on an amber medicine-bottle band.">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&display=swap">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#17110d);--ink:light-dark(#1d1713,#f5ece4);--soft:light-dark(#665a51,#bdaea2);--line:light-dark(#d9cfc6,#463a31);--band:light-dark(#9a430f,#6b2d08);--panel:light-dark(#fff,#211913);--tint:light-dark(#fbf1e8,#2b2018);--blue:light-dark(#0b4f8a,#8cc4f5);--red:light-dark(#b3141d,#ff9a94)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.5 "Atkinson Hyperlegible",Verdana,sans-serif;overflow-x:clip}
+h1,h2,h3,p{margin:0}h1{font-size:clamp(30px,5vw,44px);line-height:1.05}h2{font-size:24px;line-height:1.2}h3{font-size:18px}
+.wrap{max-width:1240px;margin:auto;padding-inline:max(16px,4vw)}
+button,select,textarea,input{font:inherit;color:inherit}
+button{min-height:44px;padding:8px 16px;border:1px solid var(--ink);border-radius:4px;background:var(--panel);cursor:pointer}
+button.main{background:var(--ink);color:var(--bg);font-weight:700}button:disabled{opacity:.5;cursor:default}
+select,textarea,input{width:100%;min-height:44px;padding:9px 11px;border:1px solid var(--soft);border-radius:4px;background:var(--panel)}
+[hidden]{display:none!important}
+:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+a{color:var(--blue)}label{font-weight:700;display:block;margin-bottom:5px}.soft{color:var(--soft)}.small{font-size:14px}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}.stackup{display:grid;gap:14px}
+.no{color:var(--red);font-weight:700}.yes{color:var(--blue);font-weight:700}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<style>
+header{background:var(--band);color:#fff;padding-block:26px 30px}
+header .top{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:end;gap:14px 30px;margin-bottom:20px}
+header p{max-width:60ch;margin-top:8px}
+.notice{background:#fff;color:#7d0c13;font-weight:700;padding:7px 12px;border-radius:4px}
+#board{background:var(--panel);color:var(--ink);border-radius:6px;overflow:hidden;width:100%;border-collapse:collapse;table-layout:fixed}
+#board th,#board td{padding:11px 14px;text-align:left;border-bottom:1px solid var(--line)}
+#board tr:last-child>*{border-bottom:0}#board td{border-left:1px solid var(--line)}
+#board .shut{background:var(--tint)}#board .count{display:block;font-size:14px;color:var(--soft)}
+@media(max-width:600px){#board th,#board td{padding:9px 7px;font-size:13px}#board .count{font-size:13px}}
+</style>
+<header><div class="wrap">
+  <div class="top"><div><h1>Patient Context Desk</h1><p>Three agents share one patient record. Each opens only the datapacks it is allowed to.</p></div>
+  <span class="notice">Synthetic data. Not for clinical use.</span></div>
+  <table id="board" aria-label="Which agent can open which datapack"></table>
+</div></header>
+<style>
+.bar{background:var(--tint);border-bottom:1px solid var(--line);padding-block:14px}
+.bar .in{display:flex;flex-wrap:wrap;gap:12px 20px;align-items:end;justify-content:space-between}
+.bar .pick{flex:1 1 280px;max-width:420px}
+main{display:grid;grid-template-columns:minmax(0,1.25fr) minmax(0,1fr);gap:36px 44px;padding-block:32px}
+main section{align-content:start}@media(max-width:820px){main{grid-template-columns:minmax(0,1fr)}}
+dl{display:grid;grid-template-columns:7.5em minmax(0,1fr);gap:8px 12px;margin:0}dt{color:var(--soft)}dd{margin:0}dd small{display:block;color:var(--soft);font-size:13px}
+.label{border:2px solid var(--ink);border-radius:6px;padding:16px;background:var(--panel);display:grid;gap:12px}
+.label.hot{border-color:var(--red)}.label.saved{border-color:var(--blue)}
+.memory{background:var(--tint);padding:12px 14px;border-radius:4px}
+details summary{cursor:pointer;min-height:32px;font-weight:700}ol{margin:6px 0 0;padding-left:22px}
+</style>
+<div class="bar"><div class="wrap in">
+  <div class="pick"><label for="patient">Patient</label><select id="patient"></select></div>
+  <div class="row"><span id="session"></span><button id="newsession">Start new session</button><button id="reset">Reset demo</button></div>
+</div></div>
+<p id="publicnote" class="wrap" style="margin-top:18px" hidden>Public demo. You act as the pharmacist, and only you see your approvals. Do not type details of any real person. What you type may be sent to Gemini and Meko. Daily limits apply.</p>
+<main class="wrap">
+  <section class="stackup" aria-labelledby="h-check">
+    <h2 id="h-check">Check a medicine change</h2>
+    <div><label for="preset">Example change</label><select id="preset"></select></div>
+    <div><label for="update">Change to check</label><textarea id="update" rows="3" maxlength="600"></textarea></div>
+    <div><button class="main" id="check">Check this change</button></div>
+    <div id="result" class="stackup" aria-live="polite"></div>
+  </section>
+  <section class="stackup" aria-labelledby="h-sum">
+    <h2 id="h-sum">Patient summary</h2>
+    <div id="summary" class="stackup"></div>
+    <div class="ai stackup" hidden><div><button id="write">Write summary with Gemini</button></div><div id="draft" aria-live="polite"></div></div>
+    <h2 style="margin-top:14px">Ask billing</h2>
+    <div><label for="question">Question</label><select id="question"></select></div>
+    <div class="ai" hidden><label for="own">Or ask in your own words</label><input id="own" maxlength="200" placeholder="Has the last bill been paid?"></div>
+    <div><button id="ask">Ask billing agent</button></div>
+    <p id="answer" aria-live="polite"></p>
+  </section>
+</main>
+<style>
+.log{background:var(--tint);padding-block:32px}.log table,#tests table{width:100%;border-collapse:collapse;margin-top:14px}
+.log th,.log td,#tests th,#tests td{text-align:left;padding:8px 10px 8px 0;border-bottom:1px solid var(--line);vertical-align:top}
+.scroll{overflow-x:auto}.log table{min-width:640px}#tests table{min-width:560px}
+#tests{padding-block:32px 56px}.nums{display:flex;flex-wrap:wrap;gap:14px 44px;margin-top:16px}.nums b{display:block;font-size:34px;line-height:1.1}
+</style>
+<section class="log"><div class="wrap">
+  <h2>Audit log</h2><p class="soft">Every read, save and refusal, newest first.</p>
+  <div class="scroll" id="audit" tabindex="0" aria-label="Audit log table"></div>
+</div></section>
+<section id="tests"><div class="wrap">
+  <h2>Test cases</h2><p class="soft">Runs the 21 prepared changes and 10 blocked reads in a separate copy. The rules and cases were written together, so a full score shows the app works as designed, not that it is safe for real patients.</p>
+  <div class="row" style="margin-top:12px"><button id="run">Run all tests</button></div>
+  <div id="testout" aria-live="polite"></div>
+</div></section>
+<p id="error" role="alert" class="wrap no"></p>
+<script type="module" src="ui.js"></script>
+</body>
+</html>

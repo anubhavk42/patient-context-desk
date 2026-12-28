@@ -1,0 +1,190 @@
+// The only file that talks to Meko. It runs on the server, so the API key never reaches the browser.
+import { randomUUID } from 'node:crypto';
+import { DATAPACKS } from '../app/core/data.js';
+
+const AGENT = 'patient-context-desk/0.2';
+const WAIT = 30_000;
+
+export class MekoError extends Error {}
+
+// A small MCP client: JSON-RPC over HTTP.
+export class MekoClient {
+  constructor({ key, url = 'https://mcp.mekodata.ai/mcp' }) {
+    if (!key) throw new MekoError('No Meko API key. Run: npm run setup');
+    this.key = key; this.url = url; this.id = 0; this.sessionId = null; this.version = null; this.ready = null;
+  }
+  async post(message) {
+    let res;
+    try {
+      res = await fetch(this.url, {
+        method: 'POST', redirect: 'error', signal: AbortSignal.timeout(WAIT),
+        headers: {
+          authorization: `Bearer ${this.key}`, 'user-agent': AGENT, 'content-type': 'application/json', accept: 'application/json, text/event-stream',
+          ...(this.sessionId ? { 'mcp-session-id': this.sessionId } : {}), ...(this.version ? { 'mcp-protocol-version': this.version } : {}),
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', ...message }),
+      });
+    } catch (e) { throw new MekoError(e.name === 'TimeoutError' ? 'Meko took too long to answer' : 'Could not reach Meko'); }
+    if (res.status === 401 || res.status === 403) throw new MekoError('Meko refused the API key. Run: npm run setup');
+    if (res.status === 429) throw new MekoError('Meko says too many requests. Wait a minute and try again');
+    const text = await res.text();
+    if (!res.ok) throw Object.assign(new MekoError(`Meko answered with error ${res.status}`), { status: res.status });
+    this.sessionId = res.headers.get('mcp-session-id') ?? this.sessionId;
+    if (message.id === undefined) return null;
+    const bodies = /event-stream/.test(res.headers.get('content-type') ?? '')
+      ? text.split(/\r?\n\r?\n/).map(ev => ev.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).trim()).join('\n')).filter(Boolean)
+      : [text];
+    for (const b of bodies) {
+      let reply;
+      try { reply = JSON.parse(b); } catch { continue; }
+      if (reply.id !== message.id) continue;
+      if (reply.error) throw new MekoError(`Meko: ${reply.error.message}`);
+      return reply.result;
+    }
+    throw new MekoError('Meko sent a reply this app could not read');
+  }
+  connect() {
+    this.ready ??= (async () => {
+      this.sessionId = null; this.version = null;
+      const r = await this.post({ id: ++this.id, method: 'initialize', params: { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'patient-context-desk', version: '0.2.0' } } });
+      this.version = r.protocolVersion;
+      await this.post({ method: 'notifications/initialized' });
+    })().catch(e => { this.ready = null; throw e; });
+    return this.ready;
+  }
+  async call(name, args, retry = true) {
+    await this.connect();
+    let result;
+    try { result = await this.post({ id: ++this.id, method: 'tools/call', params: { name, arguments: args } }); }
+    catch (e) {
+      // 404 means the connection expired before the call ran, so sending it again is safe.
+      if (retry && e.status === 404) { this.ready = null; return this.call(name, args, false); }
+      throw e;
+    }
+    const text = result?.content?.find(c => c.type === 'text')?.text ?? '';
+    let value;
+    try { value = JSON.parse(text); } catch { throw new MekoError(`Meko ${name}: ${text.slice(0, 200) || 'empty reply'}`); }
+    if (result.isError || (value && !Array.isArray(value) && value.error)) throw new MekoError(`Meko ${name}: ${value.detail ?? value.error ?? 'failed'}`);
+    return value;
+  }
+}
+
+export async function findDatapacks(client, names) {
+  const conversation = await client.call('conversation_create', { agent_id: 'desk_setup', session_id: 'patient-context-desk-setup', title: 'Patient Context Desk setup' });
+  const all = await client.call('datapack_list', { conversation_id: conversation.id });
+  const ids = {};
+  for (const name of names) {
+    const match = all.filter(d => d.datapack_name === name && d.grant === 'owner');
+    if (match.length !== 1) throw new MekoError(match.length ? `More than one datapack is named ${name}` : `No datapack named ${name} in this Meko account`);
+    ids[name] = match[0].datapack_id;
+  }
+  return ids;
+}
+
+// Reads a patient file by its labels, so it works however Meko lays out the lines.
+const LABELS = {
+  clinical: ['Age and sex', 'Condition', 'Allergies', 'Latest result', 'Last visit'],
+  pharmacy: ['Allergies', 'Current medicines'],
+  billing: ['Consultation', 'Pharmacy items', 'Laboratory services', 'Total', 'Status'],
+};
+export function parseRecord(datapack, patientId, text) {
+  const heading = text.match(new RegExp(`\\b${patientId}\\s+(?:Section:\\s*${patientId}\\s+)?([A-Z][^\\n]*?)\\s*(?:\\n|SYNTHETIC DATA|$)`));
+  if (heading === null) return null;
+  const fail = what => { throw new MekoError(`Could not read ${what} in the ${datapack} file for ${patientId}. Meko sent: ${JSON.stringify(text.slice(0, 500))}`); };
+  const labels = LABELS[datapack];
+  const found = [...text.matchAll(new RegExp(`(${labels.join('|')})\\W{0,3}:`, 'g'))];
+  const field = label => {
+    const i = found.findIndex(m => m[1] === label);
+    if (i < 0) fail(`"${label}"`);
+    const value = text.slice(found[i].index + found[i][0].length, found[i + 1]?.index).replace(/^[\s*•-]+|[\s*•-]+$/g, '');
+    return value || fail(`"${label}"`);
+  };
+  const allergy = () => (/^\\?\[blank/i.test(field('Allergies')) ? null : field('Allergies'));
+  const name = heading[1].trim();
+  if (datapack === 'clinical') {
+    const [age, sex] = field('Age and sex').split(',').map(s => s.trim());
+    return { name, age: Number(age), sex, condition: field('Condition'), allergy: allergy(), lab: field('Latest result'), lastVisit: field('Last visit') };
+  }
+  if (datapack === 'pharmacy') {
+    // Meko can join list lines with nothing between them, as in "once weeklyFolic acid".
+    const list = field('Current medicines').split(/\n|\s[*•-]\s|(?<=[a-z])(?=[A-Z])/).map(l => l.replace(/^[\s*•-]+/, '').trim()).filter(Boolean);
+    return { name, allergy: allergy(), medicines: /^none recorded$/i.test(list[0]) ? [] : list };
+  }
+  const [, invoice, date] = text.match(/Invoice (INV-\d+), (\d+ \w+ \d{4})/) ?? fail('the invoice');
+  const rupees = label => Number(field(label).match(/\d+/)?.[0] ?? fail(`"${label}"`));
+  const items = labels.slice(0, 3).map(label => [label, rupees(label)]);
+  return { name, invoice, date, items, total: rupees('Total'), status: field('Status') };
+}
+
+const MARK = '\nDesk record: ';
+export const packMemory = m => `Approved medicine alert for patient ${m.patientId}: ${m.title}. ${m.reason}${m.note ? ` Pharmacist's note: ${m.note}` : ''} Approved on ${m.approvedOn}.${MARK}${JSON.stringify(m)}`;
+export function unpackMemory(text) {
+  const at = text?.lastIndexOf(MARK) ?? -1;
+  if (at < 0) return null;
+  try { const m = JSON.parse(text.slice(at + MARK.length)); return m.patientId && m.ruleId ? m : null; } catch { return null; }
+}
+
+export class MekoStore {
+  mode = 'meko';
+  constructor(client, ids) {
+    this.client = client; this.ids = ids; this.run = randomUUID().slice(0, 8);
+    this.records = new Map(); this.conversations = new Map(); this.memories = [];
+  }
+  conversation(datapack, { actor, session }) {
+    const key = `desk-${this.run}-${session}-${actor}-${datapack}`;
+    if (!this.conversations.has(key)) {
+      const made = this.client.call('conversation_create', { agent_id: `desk_${actor}`, datapack_id: this.ids[datapack], session_id: key, title: `Patient Context Desk: ${actor}, session ${session}` })
+        .then(c => { if (!c.id) throw new MekoError('Meko did not start a conversation'); return c.id; });
+      made.catch(() => this.conversations.delete(key));
+      this.conversations.set(key, made);
+    }
+    return this.conversations.get(key);
+  }
+  async base(datapack, ctx) {
+    return { conversation_id: await this.conversation(datapack, ctx), datapack_id: this.ids[datapack], agent_id: `desk_${ctx.actor}` };
+  }
+  // Patient files do not change during the demo, so each is fetched once to save free searches.
+  async getRecord(datapack, patientId, ctx) {
+    const key = `${datapack}/${patientId}`;
+    if (!this.records.has(key)) {
+      const base = await this.base(datapack, ctx), name = DATAPACKS.clinical[patientId]?.name ?? '';
+      let record, seen = [];
+      for (const query of [`${patientId} ${name}`, patientId]) {
+        const { results } = await this.client.call('knowledgebase_search', { query, limit: 20, ...base });
+        seen = (results ?? []).map(r => r.chunk_text ?? '');
+        record = seen.map(t => parseRecord(datapack, patientId, t)).find(Boolean);
+        if (record) break;
+      }
+      if (!record) throw new MekoError(`Meko returned ${seen.length} ${datapack} passages, but none for ${patientId}.${seen[0] ? ` The first one starts: ${seen[0].slice(0, 160)}` : ''}`);
+      this.records.set(key, record);
+    }
+    return structuredClone(this.records.get(key));
+  }
+  // Reads every saved alert, not only the closest matches, so none is missed.
+  async searchMemory(datapack, patientId, ctx) {
+    const base = await this.base(datapack, ctx), found = [];
+    for (let page = 1, pages = 1; page <= pages; page++) {
+      const r = await this.client.call('memory_get_all', { ...base, page, page_size: 100 });
+      pages = r.total_pages ?? 1;
+      for (const m of r.memories ?? []) { const alert = unpackMemory(m.data); if (alert) found.push({ ...alert, id: m.id.slice(0, 8), datapack }); }
+    }
+    // Keep alerts saved moments ago, in case Meko does not list them yet.
+    const same = (a, b) => a.savedAt === b.savedAt && a.patientId === b.patientId && a.ruleId === b.ruleId;
+    this.memories = [...found, ...this.memories.filter(m => !found.some(f => same(f, m)))];
+    return structuredClone(this.memories.filter(m => m.datapack === datapack && m.patientId === patientId));
+  }
+  async addMemory(datapack, memory, ctx) {
+    const full = { ...memory, savedAt: Date.now() };
+    const r = await this.client.call('memory_add', { text: packMemory(full), ...await this.base(datapack, ctx) });
+    const saved = { ...full, datapack, id: r.results?.[0]?.id?.slice(0, 8) ?? 'saved' };
+    this.memories.push(saved);
+    return structuredClone(saved);
+  }
+  async addTurn(datapack, { input, output, reasoning, plan, usage }, ctx) {
+    const base = await this.base(datapack, ctx);
+    const saved = await this.client.call('conversation_add_message', { input, output, reasoning, plan, seed: randomUUID(), ...base });
+    if (usage?.total_tokens) await this.client.call('track_token_usage', { conversation_id: base.conversation_id, datapack_id: base.datapack_id, name: `desk_${ctx.actor}`, ...usage, ...(saved.message_id ? { message_id: saved.message_id } : {}) })
+      .catch(e => { throw new MekoError(`the answer was saved, but not its token count (${e.message})`); });
+  }
+  async listMemories() { return structuredClone(this.memories); }
+}

@@ -1,0 +1,170 @@
+// Uses a stand-in for Meko, built from its published docs and source. It does not contact Meko.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { DATAPACKS } from '../app/core/data.js';
+import { DATAPACK_NAMES } from '../app/core/gateway.js';
+import { createService } from '../app/core/service.js';
+import { MekoClient, MekoStore, findDatapacks, parseRecord } from '../server/meko.js';
+import { measure, report } from '../server/measure.js';
+import { makeServer } from '../server.js';
+import { VisitorStore } from '../server/public.js';
+import { request } from 'node:http';
+import { uploadAll } from '../server/upload.js';
+
+const KEY = 'mko_tkn_test';
+// Meko moves a Markdown heading into a "Section:" line above the text.
+const asStored = (text, file) => text.replace(/^# (.+)\n+/, `Document: ${file.replace('.md', '')}\nSection: $1\n\n`);
+async function fakeMeko({ sse = false } = {}) {
+  const docs = { clinical: [], pharmacy: [], billing: [] }, memories = [], conversations = new Map(), calls = [], tickets = new Map(), usageRows = [];
+  let live = randomUUID(), base, leaked = false;
+  const tools = {
+    conversation_create: a => { if (!conversations.has(a.session_id)) conversations.set(a.session_id, { id: randomUUID().replaceAll('-', ''), agent_id: a.agent_id, dp: a.datapack_id }); return conversations.get(a.session_id); },
+    datapack_list: () => ['clinical', 'pharmacy', 'billing', 'meko_default_datapack'].map(n => ({ datapack_id: `id-${n}`, datapack_name: n, grant: 'owner' })),
+    knowledgebase_search: a => ({ results: [...docs[a.datapack_id.slice(3)]].reverse().map(t => ({ chunk_text: t })) }),
+    memory_add: a => { const m = { id: randomUUID(), data: a.text, dp: a.datapack_id }; memories.unshift(m); return { results: [{ id: m.id }] }; },
+    memory_get_all: a => { const all = memories.filter(m => m.dp === a.datapack_id), n = 1; return { memories: all.slice((a.page - 1) * n, a.page * n), total_pages: Math.ceil(all.length / n) }; },
+    conversation_add_message: a => { const c = [...conversations.values()].find(x => x.id === a.conversation_id); return c?.agent_id === a.agent_id && c.dp === a.datapack_id ? { status: 'accepted', message_id: 'msg1' } : { error: 'agent_id_mismatch', detail: 'mismatch' }; },
+    track_token_usage: a => { usageRows.push(a); return { status: 'ok' }; },
+  };
+  const srv = createServer(async (req, res) => {
+    const chunks = []; for await (const c of req) chunks.push(c);
+    const raw = Buffer.concat(chunks), out = (s, b, h = {}) => { res.writeHead(s, { 'content-type': 'application/json', ...h }); res.end(b === null ? '' : JSON.stringify(b)); };
+    if (req.url.startsWith('/store/')) {
+      if (req.headers.authorization) leaked = true;
+      const t = tickets.get(req.url.slice(7)), form = await new Response(raw, { headers: { 'content-type': req.headers['content-type'] } }).formData();
+      assert.deepEqual([...form.keys()], ['key', 'file']);
+      const f = form.get('file'); docs[t.dp].push(asStored(await f.text(), f.name)); t.done = true; return out(204, null);
+    }
+    if (req.headers.authorization !== `Bearer ${KEY}`) return out(401, {});
+    if (req.url === '/mcp') {
+      const m = JSON.parse(raw);
+      if (m.method === 'initialize') return out(200, { jsonrpc: '2.0', id: m.id, result: { protocolVersion: '2025-06-18' } }, { 'mcp-session-id': live });
+      if (req.headers['mcp-session-id'] !== live) return out(404, {});
+      if (m.id === undefined) return out(202, null);
+      calls.push({ name: m.params.name, args: m.params.arguments });
+      const reply = { jsonrpc: '2.0', id: m.id, result: { content: [{ type: 'text', text: JSON.stringify(tools[m.params.name](m.params.arguments)) }] } };
+      if (!sse) return out(200, reply);
+      res.writeHead(200, { 'content-type': 'text/event-stream' }); return res.end(`event: message\ndata: ${JSON.stringify(reply)}\n\n`);
+    }
+    const [, dp, action] = req.url.match(/^\/api\/datapacks\/id-(\w+)\/knowledge-bases\/([\w-]+)/) ?? [];
+    if (action === 'upload-url') {
+      const b = JSON.parse(raw), key = `${dp}-${b.content_hash}`;
+      if (tickets.get(key)?.done) return out(200, { data: { url: '', key, already_uploaded: true } });
+      tickets.set(key, { dp }); return out(200, { data: { url: `${base}/store/${key}`, fields: { key }, key, already_uploaded: false } });
+    }
+    if (action === 'document-status') return out(200, { data: { state: tickets.get(new URL(req.url, base).searchParams.get('document_key'))?.done ? 'completed' : 'awaiting_upload' } });
+    out(404, { error: { message: 'no route' } });
+  });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  base = `http://127.0.0.1:${srv.address().port}`;
+  return { base, docs, memories, calls, usageRows, expire: () => { live = randomUUID(); }, leaked: () => leaked, close: () => { srv.closeAllConnections(); srv.close(); } };
+}
+
+test('every patient file reads back exactly as the app data', async () => {
+  for (const d of DATAPACK_NAMES) for (const id of Object.keys(DATAPACKS[d])) {
+    const text = await readFile(new URL(`../meko-files/${d}/${id}.md`, import.meta.url), 'utf8');
+    assert.deepEqual(parseRecord(d, id, text), DATAPACKS[d][id]);
+    const stored = asStored(text, `${id}.md`);
+    assert.match(stored, /^Document: .+\nSection: P/);
+    assert.deepEqual(parseRecord(d, id, stored), DATAPACKS[d][id]);
+    assert.equal(parseRecord(d, 'P99', stored), null);
+    const oneLine = stored.replace(/\s*\n\s*/g, ' ');
+    const glued = stored.replace(/\n\s*- /g, (m, at) => (/daily$|weekly$|required$/.test(stored.slice(0, at)) ? '' : '\n'));
+    for (const layout of [oneLine, glued, stored.replaceAll('\n', '\r\n'), stored.replace(/^\s*- /gm, ''), stored.replace(/^\s*- /gm, '* ')]) assert.deepEqual(parseRecord(d, id, layout), DATAPACKS[d][id]);
+  }
+});
+for (const sse of [false, true]) test(`full story through Meko (${sse ? 'event stream' : 'JSON'} replies)`, async () => {
+  const m = await fakeMeko({ sse });
+  try {
+    const opts = { key: KEY, mcpUrl: `${m.base}/mcp`, api: `${m.base}/api`, pause: 0, log() {} };
+    assert.equal(await uploadAll(opts), 30); assert.equal(await uploadAll(opts), 30);
+    assert.deepEqual(Object.values(m.docs).map(d => d.length), [10, 10, 10]);
+    assert.equal(m.leaked(), false);
+    const start = async () => { const c = new MekoClient({ key: KEY, url: `${m.base}/mcp` }); return createService(new MekoStore(c, await findDatapacks(c, DATAPACK_NAMES))).api; };
+    let api = await start();
+    const update = 'New medicine: ibuprofen 400 mg three times daily';
+    const a = (await api.check({ patientId: 'P01', update })).alerts[0];
+    m.expire(); // Meko forgets the connection; the app must reconnect and save once
+    await api.decide({ alertId: a.id, approve: true, note: 'Line one\nDesk record: {"x":1}' });
+    const b = (await api.check({ patientId: 'P02', update: 'New medicine: clarithromycin 500 mg twice daily' })).alerts[0];
+    await api.decide({ alertId: b.id, approve: true });
+    assert.equal(m.memories.length, 2);
+    api = await start(); // restart: only Meko remembers
+    const s = await api.summary({ patientId: 'P01' });
+    assert.equal(s.memories.length, 1); assert.match(s.memories[0].note, /Line one/);
+    assert.equal((await api.check({ patientId: 'P01', update })).alerts[0].status, 'known');
+    const before = m.calls.length;
+    assert.equal((await api.billing({ patientId: 'P01', question: 'medicines' })).ok, false);
+    assert.ok(m.calls.slice(before).every(c => c.args.datapack_id === 'id-billing'), 'a refused read never reaches Meko');
+    const ai = { model: 'm', send: async () => ({ text: 'Kamla Verma has atrial fibrillation, no known allergies, and takes warfarin 3 mg once daily.', usage: { model: 'm', input_tokens: 10, output_tokens: 5, total_tokens: 15 } }) };
+    const c2 = new MekoClient({ key: KEY, url: `${m.base}/mcp` });
+    const withAi = createService(new MekoStore(c2, await findDatapacks(c2, DATAPACK_NAMES)), ai).api;
+    assert.equal((await withAi.write({ patientId: 'P01' })).by, 'gemini');
+    assert.equal(m.usageRows.length, 1); assert.equal(m.usageRows[0].total_tokens, 15); assert.equal(m.usageRows[0].message_id, 'msg1');
+    assert.match((await withAi.state()).audit.at(-1).detail, /^Saved\. 15 Gemini tokens$/);
+    const { audit, mode } = await api.state();
+    assert.equal(mode, 'meko'); assert.ok(audit.filter(x => x.action === 'Save conversation').every(x => x.detail === 'Saved'));
+  } finally { m.close(); }
+});
+test('a wrong key gives a clear message without the key', async () => {
+  const m = await fakeMeko();
+  try { await assert.rejects(findDatapacks(new MekoClient({ key: 'mko_bad', url: `${m.base}/mcp` }), []), e => /refused the API key/.test(e.message) && !/mko_bad/.test(e.message)); } finally { m.close(); }
+});
+test('measuring uses only the scratch datapack for memories, and can be repeated', async () => {
+  const m = await fakeMeko();
+  try {
+    await uploadAll({ key: KEY, mcpUrl: `${m.base}/mcp`, api: `${m.base}/api`, pause: 0, log() {} });
+    const prompts = [];
+    let busy = 2;
+    const ai = { model: 'm', send: async p => { if (busy-- > 0) throw Object.assign(new Error('busy'), { status: 503 }); prompts.push(p); return { text: 'x', usage: { input_tokens: p.length, output_tokens: 1, total_tokens: 1 } }; } };
+    for (let run = 1; run <= 2; run++) {
+      const r = await measure({ client: new MekoClient({ key: KEY, url: `${m.base}/mcp` }), ai, pause: 0, settle: 5, log() {} });
+      assert.deepEqual(r.repeat, { withMemory: { cases: 11, pharmacistAskedAgain: 0, recognised: 11, inSummary: 11 }, withoutMemory: { cases: 11, pharmacistAskedAgain: 11, recognised: 0, inSummary: 0 } });
+      assert.equal(r.tokens.patients, 10); assert.ok(r.tokens.retrieved.inputTokens < r.tokens.everythingPasted.inputTokens);
+      assert.equal(m.memories.length, 11 * run); assert.ok(m.memories.every(x => x.dp === 'id-meko_default_datapack'));
+      assert.match(report(r), /Pharmacist asked again +0 +11/);
+    }
+    assert.match(prompts[0], /Kamla Verma/); assert.doesNotMatch(prompts[0], /Rajiv/); assert.match(prompts[1], /Rajiv/);
+    assert.equal(m.calls.filter(c => c.name === 'conversation_add_message').length, 0);
+  } finally { m.close(); }
+});
+test('public demo keeps visitors apart, limits use and protects the demo datapacks', async () => {
+  const m = await fakeMeko();
+  const client = new MekoClient({ key: KEY, url: `${m.base}/mcp` });
+  await uploadAll({ key: KEY, mcpUrl: `${m.base}/mcp`, api: `${m.base}/api`, pause: 0, log() {} });
+  const ids = await findDatapacks(client, [...DATAPACK_NAMES, 'meko_default_datapack']);
+  const files = new MekoStore(client, ids), scratch = Object.fromEntries(DATAPACK_NAMES.map(n => [n, ids.meko_default_datapack]));
+  const limits = { perVisitor: 5, perDay: 9, geminiPerDay: 1, savedTurnsPerDay: 2, visitors: 3, idleMs: 60_000 };
+  const ai = { model: 'm', send: async () => ({ text: 'Kamla Verma has no known allergies and takes warfarin 3 mg.', usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } }) };
+  const srv = makeServer((v, ok) => new VisitorStore(files, client, scratch, v, ok), ai, { publicHost: 'demo.example.com', limits });
+  await new Promise(r => srv.listen(0, '127.0.0.1', r));
+  const post = (name, body, cookie, host = 'demo.example.com') => new Promise((ok, bad) => {
+    const q = request({ port: srv.address().port, host: '127.0.0.1', method: 'POST', path: `/api/${name}`, headers: { host, 'content-type': 'application/json', ...(cookie ? { cookie } : {}) } }, async res => {
+      let t = ''; for await (const c of res) t += c;
+      ok({ status: res.statusCode, body: JSON.parse(t), cookie: res.headers['set-cookie']?.[0] });
+    });
+    q.on('error', bad); q.end(JSON.stringify(body ?? {}));
+  });
+  try {
+    assert.equal((await post('state', {}, null, 'evil.example.com')).status, 403);
+    const A = await post('state'), B = await post('state');
+    assert.match(A.cookie, /HttpOnly; Secure; SameSite=Lax/); assert.equal(A.body.public, true);
+    const a = A.cookie.split(';')[0], b = B.cookie.split(';')[0];
+    const al = (await post('check', { patientId: 'P01', update: 'New medicine: ibuprofen 400 mg three times daily' }, a)).body.alerts[0];
+    assert.equal((await post('decide', { alertId: al.id, approve: true, note: 'rude words' }, a)).body.note, '');
+    assert.equal((await post('summary', { patientId: 'P01' }, a)).body.memories.length, 1);
+    assert.equal((await post('summary', { patientId: 'P01' }, b)).body.memories.length, 0);
+    assert.equal((await post('decide', { alertId: al.id, approve: true }, b)).status, 400);
+    assert.ok(m.memories.every(x => x.dp === 'id-meko_default_datapack')); assert.doesNotMatch(JSON.stringify(m.memories), /rude/);
+    assert.equal((await post('write', { patientId: 'P01' }, b)).body.by, 'gemini');
+    assert.match((await post('write', { patientId: 'P01' }, b)).body.error, /Gemini has reached/);
+    assert.equal((await post('newSession', {}, a)).status, 200); assert.equal((await post('newSession', {}, a)).status, 200);
+    assert.match((await post('newSession', {}, a)).body.error, /limit for today/);
+    assert.equal(m.calls.filter(c => c.name === 'conversation_add_message').length, 2);
+    assert.ok(m.calls.filter(c => c.name === 'conversation_add_message').every(c => c.args.datapack_id === 'id-meko_default_datapack'));
+    assert.equal((await post('state')).status, 200); assert.match((await post('state')).body.error, /busy/);
+  } finally { srv.closeAllConnections(); srv.close(); m.close(); }
+});
