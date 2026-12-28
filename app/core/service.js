@@ -14,6 +14,16 @@ const BILLING_QUESTIONS = {
 };
 const mustBePatient = id => { if (!Object.hasOwn(DATAPACKS.clinical, id)) throw new Error('Unknown patient'); };
 
+// The answers a pharmacist can record for a blank allergy status. Fixed, so nobody types personal details.
+export const ALLERGY_ANSWERS = { none: 'No known allergies', penicillin: 'Penicillin allergy' };
+const today = () => new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+
+// Sorts what the agents share into approved alerts, open questions and answers.
+function sortMemories(memories) {
+  const latest = kind => memories.filter(m => m.kind === kind).sort((a, b) => (b.savedAt ?? 0) - (a.savedAt ?? 0))[0] ?? null;
+  return { alerts: memories.filter(m => !m.kind), gap: latest('gap'), answer: latest('answer') };
+}
+
 export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
   const gate = new Gateway(store);
   const alerts = [];
@@ -29,6 +39,7 @@ export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
         patients: Object.entries(DATAPACKS.clinical).map(([id, p]) => ({ id, name: p.name, age: p.age, sex: p.sex })),
         cases: CASES.map(({ id, patient, update }) => ({ id, patient, update })),
         questions: BILLING_QUESTIONS,
+        allergyAnswers: ALLERGY_ANSWERS,
         ruleCount: RULES.length,
         access: ACCESS,
         datapacks: DATAPACK_NAMES,
@@ -42,23 +53,24 @@ export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
       mustBePatient(patientId);
       const c = await gate.read('summary', 'clinical', patientId);
       const p = await gate.read('summary', 'pharmacy', patientId);
-      const memories = await gate.recall('summary', 'pharmacy', patientId);
-      const allergy = p.allergy ?? c.allergy;
+      const { alerts: memories, gap, answer } = sortMemories(await gate.recall('summary', 'pharmacy', patientId));
+      const onFile = p.allergy ?? c.allergy, allergy = onFile ?? answer?.title;
+      const learned = !onFile && answer ? answer : null, ask = !allergy && gap ? gap : null;
       const summary = {
         lines: [
           { label: 'Patient', text: `${c.name}, ${c.age}, ${c.sex}`, from: 'clinical record' },
           { label: 'Condition', text: c.condition, from: 'clinical record' },
-          { label: 'Allergies', text: allergy ?? 'Not recorded', from: 'pharmacy record', warn: !allergy || !/^no known/i.test(allergy) },
+          { label: 'Allergies', text: allergy ?? 'Not recorded', from: learned ? `shared memory ${learned.id}` : 'pharmacy record', warn: !allergy || !/^no known/i.test(allergy) },
           { label: 'Medicines', text: p.medicines.join('; ') || 'None recorded', from: 'pharmacy record' },
           { label: 'Latest result', text: c.lab, from: 'clinical record' },
           { label: 'Last visit', text: c.lastVisit, from: 'clinical record' },
         ],
-        memories,
+        memories, ask, learned,
       };
       await gate.turn('summary', 'clinical', patientId, {
         input: `Summarise patient ${patientId}.`,
-        output: summary.lines.map(l => `${l.label}: ${l.text}`).join('. ') + `. Remembered alerts: ${memories.map(m => m.title).join('; ') || 'none'}.`,
-        reasoning: 'Copied from the clinical and pharmacy records and approved memories. Nothing was inferred.',
+        output: summary.lines.map(l => `${l.label}: ${l.text}`).join('. ') + `. Remembered alerts: ${memories.map(m => m.title).join('; ') || 'none'}.${ask ? ` Ask at this visit: ${ask.title}.` : ''}`,
+        reasoning: ask ? `The medicine checker saved an open question in session ${ask.session} (shared memory ${ask.id})` : 'Copied from the clinical and pharmacy records and approved memories. Nothing was inferred.',
         plan: ['Read clinical record', 'Read pharmacy record', 'Search approved memories'],
       });
       return summary;
@@ -70,8 +82,9 @@ export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
       if (!text) throw new Error('Write the change to check first');
       const c = await gate.read('checker', 'clinical', patientId);
       const p = await gate.read('checker', 'pharmacy', patientId);
-      const memories = await gate.recall('checker', 'pharmacy', patientId);
-      const facts = readFacts(c, p, text);
+      const { alerts: memories, gap, answer } = sortMemories(await gate.recall('checker', 'pharmacy', patientId));
+      const onFile = p.allergy ?? c.allergy, learned = !onFile && answer ? answer : null;
+      const facts = readFacts(c, learned ? { ...p, allergy: learned.title } : p, text);
       const found = findProblems(facts);
       const results = found.map(rule => {
         const before = memories.find(m => m.ruleId === rule.id);
@@ -81,10 +94,11 @@ export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
           id: `A${alerts.length + 1}`, patientId, ruleId: rule.id, level: rule.level ?? 'alert', title: rule.title, reason: rule.reason,
           source: rule.source, url: rule.url, update: text, session: gate.session,
           status: before ? 'known' : 'waiting', memoryId: before?.id ?? null, note: before?.note ?? '',
+          learned: learned && rule.id === 'R06' ? { gap, answer: learned } : null, // only this rule uses the allergy answer
           why: [
             { fact: `New information: ${text}`, from: 'what you entered' },
             { fact: `Current medicines: ${p.medicines.join('; ') || 'none recorded'}`, from: 'pharmacy record' },
-            { fact: `Allergies: ${p.allergy ?? 'blank'}`, from: 'pharmacy record' },
+            { fact: `Allergies: ${learned?.title ?? p.allergy ?? 'blank'}`, from: learned ? `shared memory ${learned.id}, recorded by the pharmacist` : 'pharmacy record' },
             { fact: `Latest result: ${c.lab}`, from: 'clinical record' },
             before
               ? { fact: `Approved earlier, on ${before.approvedOn}`, from: `shared memory ${before.id}` }
@@ -104,7 +118,23 @@ export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
         plan: ['Read clinical record', 'Read pharmacy record', 'Search approved memories', 'Apply the fixed rules'],
       });
       for (const a of fresh) steps.set(a.id, [step]);
+      // The checker shares what it could not answer, so another agent can ask.
+      const blank = results.find(a => a.ruleId === 'R09');
+      if (blank && !gap) blank.asked = await gate.noteGap('checker', 'pharmacy', { patientId, ruleId: 'GAP-allergy', title: 'Allergy status is not recorded', reason: 'It could not be checked against a new medicine.', session: gate.session, approvedOn: today() }).then(g => g.id, () => null); // a failed save never hides the alert
+      else if (blank) blank.asked = gap.id;
       return { outcome, alerts: structuredClone(results) };
+    },
+
+    // Closes an open question. The answer goes to shared memory; the patient's file is not changed.
+    async answer({ patientId, value }) {
+      mustBePatient(patientId);
+      if (!Object.hasOwn(ALLERGY_ANSWERS, value)) throw new Error('Choose one of the listed answers');
+      const { gap, answer } = sortMemories(await gate.recall('checker', 'pharmacy', patientId));
+      if (!gap || answer) throw new Error('There is no open question for this patient');
+      const title = ALLERGY_ANSWERS[value];
+      const saved = await gate.remember('pharmacist', 'pharmacy', { kind: 'answer', patientId, ruleId: 'GAP-allergy', title, reason: gap.title, answers: gap.id, session: gate.session, approvedOn: today() });
+      await gate.turn('pharmacist', 'pharmacy', patientId, { input: `Answer the open question for ${patientId}: ${gap.title}.`, output: `Recorded: ${title}, saved as ${saved.id}`, reasoning: `The medicine checker saved this question in session ${gap.session} (shared memory ${gap.id})`, plan: ['Read the question', 'Ask the patient', 'Save the answer to shared memory'] });
+      return saved;
     },
 
     async decide({ alertId, approve, note }) {
@@ -114,7 +144,7 @@ export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
       if (approve === true) {
         alert.status = 'saving'; // a second click must not save twice
         const saved = await gate.remember('pharmacist', 'pharmacy', {
-          patientId: alert.patientId, ruleId: alert.ruleId, title: alert.title, reason: alert.reason, note: alert.note, session: gate.session, checked: steps.get(alert.id)?.[0]?.ref ?? null, approvedOn: new Date().toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' }),
+          patientId: alert.patientId, ruleId: alert.ruleId, title: alert.title, reason: alert.reason, note: alert.note, session: gate.session, checked: steps.get(alert.id)?.[0]?.ref ?? null, approvedOn: today(),
         }).catch(e => { alert.status = 'waiting'; throw e; });
         alert.memoryId = saved.id;
         alert.status = 'approved';
@@ -158,8 +188,8 @@ export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
       mustBePatient(patientId); needAi();
       const c = await gate.read('summary', 'clinical', patientId);
       const p = await gate.read('summary', 'pharmacy', patientId);
-      const memories = await gate.recall('summary', 'pharmacy', patientId);
-      const { facts, mustMention } = summaryFacts(c, p, memories);
+      const { alerts: memories, answer } = sortMemories(await gate.recall('summary', 'pharmacy', patientId));
+      const { facts, mustMention } = summaryFacts(c, { ...p, allergy: p.allergy ?? c.allergy ?? answer?.title ?? null }, memories);
       const result = await writeSummary(ai, facts, mustMention);
       await gate.turn('summary', 'clinical', patientId, { input: `Write a pre-visit summary of ${patientId}.`, output: result.text, reasoning: result.note || 'Written by Gemini from the listed facts, then checked against them.', plan: ['Read clinical record', 'Read pharmacy record', 'Search approved memories', 'Write', 'Check against the record'], usage: result.usage });
       return result;
@@ -190,6 +220,8 @@ export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
         return { kind, actor: step.actor, datapack: step.datapack, session: step.session, input, output, reasoning, plan, at: at ?? step.at ?? null, id: back?.id ?? null, readBack: Boolean(back) };
       };
       const list = [];
+      const shared = (m, kind) => ({ kind, actor: kind === 'gap' ? 'checker' : 'pharmacist', id: m.id, title: m.title, approvedOn: m.approvedOn, session: m.session, at: m.savedAt ?? null });
+      if (alert.learned) list.push(...[alert.learned.gap && shared(alert.learned.gap, 'gap'), shared(alert.learned.answer, 'answer')].filter(Boolean));
       if (alert.status === 'known' && memory) {
         if (memory.checked) list.push(await turn({ actor: 'checker', datapack: 'pharmacy', session: memory.session, ref: memory.checked }, 'check'));
         if (memory.conversationId) list.push(await turn({ actor: 'pharmacist', datapack: 'pharmacy', session: memory.session, ref: { conversationId: memory.conversationId, says: `saved as ${memory.id}` } }, 'decision'));
@@ -200,7 +232,7 @@ export function createService(store = new MemoryStore(DATAPACKS), ai = null) {
         list.push(await turn(s, kind));
         if (kind === 'decision') list.push(...saved);
       }
-      const found = list.filter(Boolean), turns = found.filter(s => s.kind !== 'memory');
+      const found = list.filter(Boolean), turns = found.filter(s => s.plan);
       return { alertId, title: alert.title, ruleId: alert.ruleId, source: alert.source, url: alert.url, steps: found, missing: list.length - found.length, readBack: turns.filter(s => s.readBack).length, turns: turns.length, mode: gate.store.mode ?? 'local' };
     },
 

@@ -56,17 +56,17 @@ function draw() {
   $('audit').innerHTML = state.audit.length ? `<table><thead><tr><th>Time</th><th>Session</th><th>Who</th><th>Action</th><th>Datapack</th><th>Patient</th><th>Result</th></tr></thead><tbody>${state.audit.slice(-60).reverse().map(x => `<tr><td>${esc(new Date(x.at).toLocaleTimeString())}</td><td>${x.session}</td><td>${esc(state.access[x.actor]?.label ?? x.actor)}</td><td>${esc(x.action)}</td><td>${esc(x.datapack)}</td><td>${esc(x.patientId)}</td><td><span class="${x.allowed ? 'yes' : 'no'}">${x.allowed ? 'Allowed' : 'Refused'}</span>. ${esc(x.detail)}</td></tr>`).join('')}</tbody></table>${state.audit.length > 60 ? `<p class="small soft">Showing the latest 60 of ${state.audit.length}.</p>` : ''}` : '<p>No activity yet.</p>';
 }
 
-const STEP = { check: 'checked the change', decision: 'reviewed the alert', memory: 'Saved to shared memory', reuse: 'found the earlier approval', explain: 'explained the alert' };
+const STEP = { check: 'checked the change', decision: 'reviewed the alert', memory: 'Saved to shared memory', reuse: 'found the earlier approval', explain: 'explained the alert', gap: 'Medicine checker shared an open question', answer: 'Pharmacist recorded the answer' };
 const when = at => (at ? new Date(at).toLocaleString([], { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit' }) : 'time not recorded');
 function traceView(t) {
   const from = t.mode !== 'meko' ? 'Running without Meko, so these steps come from this app.'
     : t.readBack === t.turns && !t.missing ? 'Read back from Meko just now.' : `${t.readBack} of ${t.turns + t.missing} steps were read back from Meko.${t.turns > t.readBack ? ' The rest are shown from this app.' : ''}${t.missing ? ` ${t.missing} could not be shown.` : ''}`;
   return `<section class="trace" aria-label="Decision trace"><h3>Decision trace</h3><p class="small soft">${from}</p><ol>${t.steps.map(s => {
-    const meta = `<p class="small soft">Session ${s.session}, ${esc(when(s.at))}. ${s.kind === 'memory' ? `Meko memory ${esc(s.id)}` : s.readBack ? `Meko step ${esc(s.id)}` : 'Shown from this app'}</p>`;
-    if (s.kind === 'memory') return `<li><h4>${STEP.memory}</h4>${meta}<dl><dt>Saved</dt><dd>${esc(s.title)}, approved ${esc(s.approvedOn)}</dd></dl></li>`;
+    const meta = `<p class="small soft">Session ${s.session}, ${esc(when(s.at))}. ${!s.plan ? `${t.mode === 'meko' ? 'Meko memory' : 'Memory'} ${esc(s.id)}` : s.readBack ? `Meko step ${esc(s.id)}` : 'Shown from this app'}</p>`;
+    if (!s.plan) return `<li><h4>${STEP[s.kind]}</h4>${meta}<dl><dt>Saved</dt><dd>${esc(s.title)}${s.kind === 'memory' ? `, approved ${esc(s.approvedOn)}` : ''}</dd></dl></li>`;
     const lines = s.reasoning.split('\n'), first = s.kind === 'reuse' ? t.steps.find(x => x.kind === 'check') : null;
     const added = first ? lines.filter(l => !first.reasoning.split('\n').includes(l)) : [];
-    const why = added.length ? ['Same facts as step 1', ...added] : lines;
+    const why = added.length ? [`Same facts as step ${t.steps.indexOf(first) + 1}`, ...added] : lines;
     return `<li><h4>${esc(state.access[s.actor].label)} ${STEP[s.kind]}</h4>${meta}<dl><dt>Asked to</dt><dd>${esc(s.input)}</dd><dt>Did</dt><dd>${esc(s.plan.map((p, i) => (i ? p[0].toLowerCase() + p.slice(1) : p)).join(', '))}</dd><dt>Why</dt><dd>${why.length > 1 ? `<ul>${why.map(l => `<li>${esc(l)}</li>`).join('')}</ul>` : esc(why[0])}</dd><dt>Result</dt><dd><b>${esc(s.output)}</b></dd></dl></li>`;
   }).join('')}</ol></section>`;
 }
@@ -75,6 +75,8 @@ function alertCard(a) {
   const status = { waiting: a.level === 'warning' ? 'Warning, waiting for pharmacist' : 'Alert, waiting for pharmacist', approved: `Approved and saved as ${a.memoryId}`, rejected: 'Rejected and not saved', known: `Already approved earlier, from memory ${a.memoryId}` }[a.status];
   return `<article class="label ${a.status === 'waiting' ? 'hot' : 'saved'}"><div><p class="${a.status === 'waiting' ? 'no' : 'yes'}">${esc(status)}</p><h3>${esc(a.title)}</h3></div>
   <p>${esc(a.reason)} ${a.url ? `<a href="${esc(a.url)}" target="_blank" rel="noopener">Source: ${esc(a.source)}</a>` : `Source: ${esc(a.source)}`}</p>
+  ${a.asked ? `<p class="memory">The checker saved this as an open question (${esc(a.asked)}). The summary agent will ask it at the next visit.</p>` : ''}
+  ${a.learned ? `<p class="memory">Caught because of a shared answer. The patient's file is still blank, but the pharmacist recorded “${esc(a.learned.answer.title)}” (${esc(a.learned.answer.id)}).</p>` : ''}
   ${a.note ? `<p>Pharmacist's note: ${esc(a.note)}</p>` : ''}
   <details><summary>Why was this raised?</summary><ol>${a.why.map(w => `<li>${esc(w.fact)} <span class="soft">(${esc(w.from)})</span></li>`).join('')}</ol></details>
   ${a.explanation ? draft(a.explanation) : state.ai ? `<div><button data-explain="${a.id}">Explain with Gemini</button></div>` : ''}
@@ -86,6 +88,8 @@ function alertCard(a) {
 async function loadSummary() {
   const s = await call('summary', { patientId: patient() });
   $('summary').innerHTML = `<dl>${s.lines.map(l => `<dt>${esc(l.label)}</dt><dd class="${l.warn ? 'no' : ''}">${esc(l.text)}<small>From ${esc(l.from)}</small></dd>`).join('')}</dl>
+  ${s.ask ? `<div class="memory ask"><h3>Ask at this visit</h3><p>${esc(s.ask.title)}. The medicine checker found this in session ${s.ask.session} and shared it. <span class="soft">(${esc(s.ask.id)})</span></p>
+    <label for="allergy">What did the patient say?</label><div class="row"><select id="allergy">${Object.entries(state.allergyAnswers).map(([k, v]) => `<option value="${esc(k)}">${esc(v)}</option>`).join('')}</select><button data-answer>Record the answer</button></div></div>` : ''}
   <div class="memory"><h3>Remembered alerts</h3>${s.memories.length ? s.memories.map(m => `<p><b>${esc(m.title)}.</b> ${esc(m.reason)}${m.note ? ` Note: ${esc(m.note)}` : ''} <span class="soft">(${esc(m.id)}, approved ${esc(m.approvedOn)})</span></p>`).join('') : '<p class="soft">None for this patient yet.</p>'}</div>`;
 }
 
@@ -104,6 +108,7 @@ $('preset').onchange = () => { $('update').value = state.cases.find(c => c.id ==
 $('check').onclick = () => act(async () => {
   const r = await call('check', { patientId: patient(), update: $('update').value });
   outcome = r.outcome; shown = r.alerts.map(a => a.id);
+  if (r.alerts.some(a => a.asked)) await loadSummary();
 });
 $('result').onclick = e => {
   const x = e.target.closest('[data-explain]');
@@ -117,6 +122,10 @@ $('result').onclick = e => {
     await call('decide', { alertId: b.dataset.id, approve: b.dataset.decide === 'yes', note: $(`note-${b.dataset.id}`).value });
     await loadSummary();
   });
+};
+$('summary').onclick = e => {
+  if (!e.target.closest('[data-answer]')) return;
+  act(async () => { await call('answer', { patientId: patient(), value: $('allergy').value }); outcome = null; shown = []; await loadSummary(); });
 };
 $('ask').onclick = () => act(async () => {
   const own = $('own').value.trim();

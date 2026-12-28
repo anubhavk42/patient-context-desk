@@ -35,9 +35,40 @@ Open http://localhost:3000. Run the tests with `npm test`.
 |---|---|
 | Datapacks | clinical, pharmacy, billing |
 | Knowledge base | One file per patient in each datapack |
-| Memory | Alerts a pharmacist approved |
+| Memory | Alerts a pharmacist approved, open questions from the checker, and the answers |
 | Conversations | What each agent and the pharmacist did, and why. **Trace this decision** reads these steps back |
 | Token tracking | Gemini tokens used for each answer |
+
+## How it fits together
+
+```mermaid
+flowchart LR
+  P[Pharmacist] --> UI[Web page]
+  UI --> A1[Patient summary agent]
+  UI --> A2[Medicine checker]
+  UI --> A3[Billing agent]
+  A1 --> G{Gateway: access list and audit log}
+  A2 --> G
+  A3 --> G
+  G -->|allowed only| M[(Meko: datapacks, knowledge base, memory, conversations)]
+  A2 --> R[11 fixed rules]
+  A1 --> L[Gemini: wording only]
+  A3 --> L
+  L --> C[Check against the record]
+```
+
+The gateway enforces access in this app, before any call to Meko. One Meko key can open all the datapacks, so the key stays on the server and no agent ever gets it. A real system should also give each agent its own Meko access.
+
+## Agents that build on each other
+
+Try it with patient P09, whose allergy status is blank:
+
+1. Check amoxicillin, using the example that says the allergy field is still blank. The checker cannot rule out an allergy, so it saves an open question to shared memory.
+2. Start a new session. The summary agent shows the question under **Ask at this visit**.
+3. Record "Penicillin allergy".
+4. Check the same change again. The checker now raises the penicillin alert. The patient's file is still blank; it learned this from shared memory.
+
+The checker can save questions, but only the pharmacist can save answers and approvals.
 
 ## Tracing a decision
 

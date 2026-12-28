@@ -117,7 +117,10 @@ export function parseRecord(datapack, patientId, text) {
 }
 
 const MARK = '\nDesk record: ';
-export const packMemory = m => `Approved medicine alert for patient ${m.patientId}: ${m.title}. ${m.reason}${m.note ? ` Pharmacist's note: ${m.note}` : ''} Approved on ${m.approvedOn}.${MARK}${JSON.stringify(m)}`;
+const saysWhat = m => (m.kind === 'gap' ? `Open question for patient ${m.patientId}: ${m.title}. ${m.reason} Found by the medicine checker.`
+  : m.kind === 'answer' ? `Answer for patient ${m.patientId}: ${m.title}. Recorded by the pharmacist on ${m.approvedOn}.`
+  : `Approved medicine alert for patient ${m.patientId}: ${m.title}. ${m.reason}${m.note ? ` Pharmacist's note: ${m.note}` : ''} Approved on ${m.approvedOn}.`);
+export const packMemory = m => `${saysWhat(m)}${MARK}${JSON.stringify(m)}`;
 export function unpackMemory(text) {
   const at = text?.lastIndexOf(MARK) ?? -1;
   if (at < 0) return null;
@@ -126,7 +129,7 @@ export function unpackMemory(text) {
 
 export class MekoStore {
   mode = 'meko';
-  waits = [700, 1500];
+  waits = [700, 1300, 2000, 3000];
   constructor(client, ids) {
     this.client = client; this.ids = ids; this.run = randomUUID().slice(0, 8);
     this.records = new Map(); this.conversations = new Map(); this.memories = [];

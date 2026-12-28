@@ -149,6 +149,45 @@ test('a decision is traced from the first check to its reuse after a restart, fr
     await assert.rejects(api.trace({ alertId: 'A99' }), /Unknown alert/);
   } finally { m.close(); }
 });
+test('one agent asks, a person answers, another agent catches what it could not before', async () => {
+  const m = await fakeMeko();
+  try {
+    await uploadAll({ key: KEY, mcpUrl: `${m.base}/mcp`, api: `${m.base}/api`, pause: 0, log() {} });
+    const start = async () => { const c = new MekoClient({ key: KEY, url: `${m.base}/mcp` }), s = new MekoStore(c, await findDatapacks(c, DATAPACK_NAMES)); s.waits = [1]; return createService(s).api; };
+    const update = 'New medicine for dental infection: amoxicillin 500 mg three times daily';
+    let api = await start();
+    await assert.rejects(api.answer({ patientId: 'P09', value: 'penicillin' }), /no open question/);
+    const first = (await api.check({ patientId: 'P09', update })).alerts;
+    assert.deepEqual(first.map(a => a.ruleId), ['R09']); assert.ok(first[0].asked);
+    await api.check({ patientId: 'P09', update });
+    assert.equal(m.memories.filter(x => /^Open question/.test(x.data)).length, 1, 'asked once');
+
+    api = await start(); // a new visit: the summary agent asks what the checker could not answer
+    let s = await api.summary({ patientId: 'P09' });
+    assert.equal(s.ask.id, first[0].asked); assert.equal(s.memories.length, 0, 'an open question is not an approval');
+    assert.equal((await api.check({ patientId: 'P09', update })).alerts[0].status, 'waiting');
+    await assert.rejects(api.answer({ patientId: 'P09', value: 'anything' }), /listed answers/);
+    await api.answer({ patientId: 'P09', value: 'penicillin' });
+    await assert.rejects(api.answer({ patientId: 'P09', value: 'none' }), /no open question/);
+
+    api = await start(); // now the checker knows more than the patient's file does
+    s = await api.summary({ patientId: 'P09' });
+    assert.equal(s.ask, null); assert.equal(s.lines.find(l => l.label === 'Allergies').text, 'Penicillin allergy');
+    const later = (await api.check({ patientId: 'P09', update })).alerts;
+    assert.deepEqual(later.map(a => a.ruleId), ['R06']); assert.match(later[0].why.find(w => /Allergies/.test(w.fact)).from, /shared memory .+ pharmacist/);
+    const t = await api.trace({ alertId: later[0].id });
+    assert.deepEqual(t.steps.map(x => x.kind), ['gap', 'answer', 'check']); assert.equal(t.readBack, 1); assert.equal(t.turns, 1);
+    const other = (await api.check({ patientId: 'P09', update: 'New medicine: ibuprofen' })).alerts;
+    assert.deepEqual(other.map(a => [a.ruleId, a.learned]), [['R10', null]], 'no credit when the answer played no part');
+    assert.equal((await api.check({ patientId: 'P06', update })).alerts.some(a => a.learned), false, 'answers stay with their patient');
+  } finally { m.close(); }
+});
+test('only the checker may save questions, and only the pharmacist may answer', async () => {
+  const { gate } = createService(), q = { patientId: 'P09', ruleId: 'GAP-allergy', title: 'x', reason: 'y' };
+  for (const actor of ['summary', 'billing', 'pharmacist']) await assert.rejects(gate.noteGap(actor, 'pharmacy', q), { name: 'AccessDenied' });
+  for (const actor of ['summary', 'checker', 'billing']) await assert.rejects(gate.remember(actor, 'pharmacy', q), { name: 'AccessDenied' });
+  await assert.rejects(gate.noteGap('checker', 'clinical', q), { name: 'AccessDenied' });
+});
 test('without Meko a rejected alert is traced from the app', async () => {
   const { api } = createService();
   const a = (await api.check({ patientId: 'P01', update: 'New medicine: ibuprofen 400 mg three times daily' })).alerts[0];
@@ -171,7 +210,7 @@ test('measuring uses only the scratch datapack for memories, and can be repeated
       const r = await measure({ client: new MekoClient({ key: KEY, url: `${m.base}/mcp` }), ai, pause: 0, settle: 5, log() {} });
       assert.deepEqual(r.repeat, { withMemory: { cases: 11, pharmacistAskedAgain: 0, recognised: 11, inSummary: 11 }, withoutMemory: { cases: 11, pharmacistAskedAgain: 11, recognised: 0, inSummary: 0 } });
       assert.equal(r.tokens.patients, 10); assert.ok(r.tokens.retrieved.inputTokens < r.tokens.everythingPasted.inputTokens);
-      assert.equal(m.memories.length, 11 * run); assert.ok(m.memories.every(x => x.dp === 'id-meko_default_datapack'));
+      assert.equal(m.memories.filter(x => /^Approved/.test(x.data)).length, 11 * run); assert.ok(m.memories.every(x => x.dp === 'id-meko_default_datapack'));
       assert.match(report(r), /Pharmacist asked again +0 +11/);
     }
     assert.match(prompts[0], /Kamla Verma/); assert.doesNotMatch(prompts[0], /Rajiv/); assert.match(prompts[1], /Rajiv/);

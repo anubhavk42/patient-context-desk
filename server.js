@@ -30,6 +30,7 @@ export function makeServer(makeStore = () => undefined, ai = null, { publicHost 
     trace: (v, a) => v.service.api.trace(a),
     askBilling: (v, a) => v.service.api.askBilling(a),
     billing: (v, a) => v.service.api.billing(a),
+    answer: (v, a) => v.service.api.answer(a),
     newSession: v => v.service.api.newSession(),
     runTests: () => runTests(),
     reset: v => { v.service = createService(visitors ? makeStore(v.id, actor => visitors.turnAllowed(actor)) : makeStore(), ai); return {}; },

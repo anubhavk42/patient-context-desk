@@ -1,16 +1,17 @@
 // Every read and write goes through here. An agent never touches the store itself.
 export const DATAPACK_NAMES = ['clinical', 'pharmacy', 'billing'];
 
+// gaps: an agent may save an open question there. It can never save an approval or an answer.
 export const ACCESS = {
-  summary:    { label: 'Patient summary',  read: ['clinical', 'pharmacy'], write: [] },
-  checker:    { label: 'Medicine checker', read: ['clinical', 'pharmacy'], write: [] },
-  billing:    { label: 'Billing',          read: ['billing'],              write: [] },
-  pharmacist: { label: 'Pharmacist',       read: ['pharmacy'],             write: ['pharmacy'] },
+  summary:    { label: 'Patient summary',  read: ['clinical', 'pharmacy'], write: [], gaps: [] },
+  checker:    { label: 'Medicine checker', read: ['clinical', 'pharmacy'], write: [], gaps: ['pharmacy'] },
+  billing:    { label: 'Billing',          read: ['billing'],              write: [], gaps: [] },
+  pharmacist: { label: 'Pharmacist',       read: ['pharmacy'],             write: ['pharmacy'], gaps: [] },
 };
 
 export class AccessDenied extends Error {
   constructor(actor, action, datapack) {
-    super(`${ACCESS[actor]?.label ?? actor} may not ${action} the ${datapack} datapack`);
+    super(`${ACCESS[actor]?.label ?? actor} may not ${action === 'gaps' ? 'save questions in' : action} the ${datapack} datapack`);
     this.name = 'AccessDenied';
   }
 }
@@ -49,6 +50,12 @@ export class Gateway {
     this.guard(actor, 'write', 'Save memory', datapack, memory.patientId);
     const saved = await this.store.addMemory(datapack, memory, this.ctx(actor));
     this.log(actor, 'Save memory', datapack, memory.patientId, true, `Saved as ${saved.id}`);
+    return saved;
+  }
+  async noteGap(actor, datapack, gap) {
+    this.guard(actor, 'gaps', 'Save open question', datapack, gap.patientId);
+    const saved = await this.store.addMemory(datapack, { ...gap, kind: 'gap' }, this.ctx(actor));
+    this.log(actor, 'Save open question', datapack, gap.patientId, true, `Saved as ${saved.id}`);
     return saved;
   }
   // Saves what the agent was asked and what it answered. A failure here never hides the answer.
